@@ -37,7 +37,7 @@ AIS_COLS = [
 # features of day t can therefore be traded at the close of day t + 1 at the earliest.
 AIS_LAG_DAYS = 1
 
-CONGESTION_ZSCORE = 1.5
+CONGESTION_ZSCORE = 1.5     # threshold of congestion_flag
 
 
 def _read_daily(path: Path) -> pd.DataFrame:
@@ -96,17 +96,6 @@ def build_ais_features(gravity: pd.DataFrame) -> pd.DataFrame:
     f["log_capacity"]    = np.log1p(gravity["total_capacity"])
     f["congestion_flag"] = (f["gravity_zscore60"] > CONGESTION_ZSCORE).astype(float)
     return f.dropna(subset=["gravity_zscore60"])
-
-
-def causal_episodes(zscore: pd.Series, threshold: float = CONGESTION_ZSCORE, min_days: int = 3) -> pd.Series:
-    """
-    1.0 from the `min_days`-th consecutive day above the threshold until the first day below.
-
-    Day t only depends on days up to t, unlike the PINN windows, which are centred on
-    a peak that is known afterwards.
-    """
-    above = (zscore > threshold).astype(float)
-    return (above.rolling(min_days, min_periods=min_days).sum() == min_days).astype(float)
 
 
 def align_with_returns(features: pd.DataFrame, forward_returns: pd.Series, lag_days: int) -> pd.DataFrame:

@@ -21,10 +21,10 @@ def gravity():
 
 @pytest.fixture
 def data(gravity):
-    """Trading-day table with one PINN window, from 1 March to 29 May 2019."""
+    """Trading-day table with two 90-day PINN windows, in 2019 and 2020."""
     rng = np.random.default_rng(1)
-    window = pd.date_range("2019-03-01", periods=90)
-    features = build_feature_matrix(gravity, pd.Series(rng.random(90), index=window))
+    windows = pd.date_range("2019-03-01", periods=90).append(pd.date_range("2020-03-01", periods=90))
+    features = build_feature_matrix(gravity, pd.Series(rng.random(180), index=windows))
     trading_days = pd.bdate_range("2017-01-01", "2020-12-31")
     prices = pd.Series(np.exp(np.cumsum(0.02 * rng.standard_normal(len(trading_days)))), index=trading_days)
     return md.align_with_returns(features, forward_return(prices, 5), lag_days=0)
@@ -38,7 +38,7 @@ def test_episode_metrics_use_the_episode_days(data):
     """
     pred = predict_models(data, embargo=5)
     y = data["fwd_ret"].to_numpy()
-    in_window = data["pinn_window"].to_numpy() == 1
+    in_window = data["pinn_window"].to_numpy()
     pred["2Regime-PINN"] = np.where(in_window, y, -y)       # right on episode days only
     _, by_regime = evaluate(data, pred.where(pred["Baseline"].notna()), horizon=5)
     episode = next(r for r in by_regime if r["model"] == "2Regime-PINN" and r["regime"] == "episode")
@@ -46,26 +46,20 @@ def test_episode_metrics_use_the_episode_days(data):
     assert episode["n_oos"] == in_window.sum()
 
 
-def test_two_regime_models_equal_the_baseline_outside_episodes(data):
+def test_two_regime_model_equals_the_baseline_outside_the_windows(data):
     pred = predict_models(data, embargo=5)
-    for model, flag in (("2Regime-causal", "causal_episode"), ("2Regime-PINN", "pinn_window")):
-        outside = data[flag].to_numpy() != 1
-        pd.testing.assert_series_equal(pred[model][outside], pred["Baseline"][outside], check_names=False)
+    outside, inside = ~data["pinn_window"], data["pinn_window"]
+    pd.testing.assert_series_equal(pred["2Regime-PINN"][outside], pred["Baseline"][outside], check_names=False)
+    assert (pred["2Regime-PINN"][inside] != pred["Baseline"][inside]).any()
 
 
-def test_ais_features_and_causal_episodes_ignore_the_future(gravity):
+def test_ais_features_ignore_the_future(gravity):
     cut = 800
     changed = gravity.copy()
     changed.iloc[cut:] *= 50
     a = build_feature_matrix(gravity, pd.Series(dtype=float)).loc[:gravity.index[cut - 1]]
     b = build_feature_matrix(changed, pd.Series(dtype=float)).loc[:gravity.index[cut - 1]]
     pd.testing.assert_frame_equal(a, b)
-    assert a["causal_episode"].sum() > 0
-
-
-def test_causal_episode_starts_after_three_days():
-    zscore = pd.Series([0, 2, 2, 2, 2, 0, 2, 2, 0], dtype=float)
-    assert md.causal_episodes(zscore).tolist() == [0, 0, 0, 1, 1, 0, 0, 0, 0]
 
 
 def test_lagged_features_come_from_the_previous_calendar_day(gravity):

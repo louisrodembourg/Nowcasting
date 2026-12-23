@@ -140,6 +140,14 @@ def block_bootstrap_ci(
     return _interval(_ic(pred[i], actual[i]), level)
 
 
+def block_bootstrap_mean_ci(
+    x: np.ndarray, block: int, n_boot: int = 1000, level: float = 0.95, seed: int = 0,
+) -> tuple[float, float]:
+    """Percentile interval of a mean, e.g. of the loss difference between two models."""
+    x = np.asarray(x, dtype=float)
+    return _interval(x[_block_indices(len(x), block, n_boot, seed)].mean(axis=1), level)
+
+
 def delta_ic_ci(
     pred: np.ndarray, reference: np.ndarray, actual: np.ndarray, horizon: int,
     n_boot: int = 1000, level: float = 0.95, seed: int = 0,
