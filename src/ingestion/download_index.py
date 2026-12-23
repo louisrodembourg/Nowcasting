@@ -10,9 +10,7 @@ import argparse
 import logging
 from datetime import date
 from pathlib import Path
-import string
 
-import pandas as pd
 import yfinance as yf
 
 log = logging.getLogger(__name__)

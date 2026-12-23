@@ -102,7 +102,6 @@ def load_index(ticker: str) -> pl.DataFrame:
         parsed_dates = []
         values = []
         from datetime import date as _date
-        import datetime
         for d_str, v_str in zip(df["date_raw"].to_list(), df["value_raw"].to_list()):
             try:
                 day, month, year = d_str.split("/")

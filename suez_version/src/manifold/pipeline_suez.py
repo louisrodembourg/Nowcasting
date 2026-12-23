@@ -25,16 +25,11 @@ log = logging.getLogger(__name__)
 DEFAULT_K = 5
 DEFAULT_N_EIGENVECTORS = 5
 
-SCRIPT_DIR = Path(
-    "C:/Users/hadri/OneDrive/Documents/Documents/Enseignement/UTC/Cours/P26_TZ/Nowcasting_suez"
-)
-DATA_PATH = SCRIPT_DIR / "data/fusion.csv"
-OUTPUT_DIR = Path(
-    "C:/Users/hadri/OneDrive/Documents/Documents/Enseignement/UTC/Cours/P26_TZ/Nowcasting_suez/outputs/figures"
-)
-FEATURES_DIR = Path(
-    "C:/Users/hadri/OneDrive/Documents/Documents/Enseignement/UTC/Cours/P26_TZ/Nowcasting_suez/data/features"
-)
+# suez_version/data/fusion.csv is built by suez_version/fusion_csv.py (Global Fishing Watch exports)
+SUEZ_DIR     = Path(__file__).resolve().parents[2]
+DATA_PATH    = SUEZ_DIR / "data/fusion.csv"
+OUTPUT_DIR   = SUEZ_DIR / "outputs/figures"
+FEATURES_DIR = SUEZ_DIR / "data/features"
 
 
 def load_suez_data():
@@ -285,14 +280,7 @@ def compute_daily_gravity(d, df, constituent_zones):
 
 
 def aggregate_gravity(daily_df):
-    if daily_df is None or len(daily_df) == 0:
-        return {
-            "date": d.isoformat(),
-            "total_vessels": 0,
-            "constituent_vessels": 0,
-            "gravity_score": 0,
-        }
-
+    """Daily totals of a non-empty day (the caller skips empty ones)."""
     const_only = daily_df.filter(pl.col("is_constituent"))
 
     total_vessels = daily_df["vessel_id"].n_unique()
@@ -374,7 +362,7 @@ def main():
         d = start
         while d <= end:
             daily_df = compute_daily_gravity(d, df, constituent_zones)
-            if daily_df is not None:
+            if daily_df is not None and len(daily_df) > 0:
                 agg = aggregate_gravity(daily_df)
                 all_scores.append(agg)
             d += timedelta(days=1)

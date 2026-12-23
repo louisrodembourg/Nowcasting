@@ -1,12 +1,12 @@
+"""Merge the monthly Global Fishing Watch exports (suez_version/data/suez_*.csv) into fusion.csv."""
+from pathlib import Path
+
 import pandas as pd
 
-# Load the files
-df1 = pd.read_csv("C:\\Users\\hadri\\OneDrive\\Documents\\Documents\\Enseignement\\UTC\\Cours\\P26_TZ\\Nowcasting_suez\\data\\suez_03_21.csv")
-df2 = pd.read_csv("C:\\Users\\hadri\\OneDrive\\Documents\\Documents\\Enseignement\\UTC\\Cours\\P26_TZ\\Nowcasting_suez\\data\\suez_04_21.csv")
-df3 = pd.read_csv("C:\\Users\\hadri\\OneDrive\\Documents\\Documents\\Enseignement\\UTC\\Cours\\P26_TZ\\Nowcasting_suez\\data\\suez_05_21.csv")
+DATA_DIR = Path(__file__).resolve().parent / "data"
 
-# Merge (vertical concatenation)
-df_final = pd.concat([df1, df2, df3], ignore_index=True)
-
-# Save the result
-df_final.to_csv("C:\\Users\\hadri\\OneDrive\\Documents\\Documents\\Enseignement\\UTC\\Cours\\P26_TZ\\Nowcasting_suez\\data\\fusion.csv", index=False)
+if __name__ == "__main__":
+    paths = sorted(DATA_DIR.glob("suez_*.csv"))
+    if not paths:
+        raise FileNotFoundError(f"No suez_*.csv in {DATA_DIR}")
+    pd.concat([pd.read_csv(path) for path in paths], ignore_index=True).to_csv(DATA_DIR / "fusion.csv", index=False)
