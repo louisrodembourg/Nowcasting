@@ -8,98 +8,39 @@ Outputs:
   - outputs/financial/corr_lagscan.csv   : full table
   - outputs/financial/corr_heatmap.png   : features × lags heatmap per target/horizon
   - outputs/financial/corr_summary.csv   : top features per target × horizon
+
+In-sample and exploratory. The best of several hundred (feature, lag) pairs is not evidence:
+p_value is the circular-shift p-value (valid for overlapping returns) and p_holm accounts for
+the number of pairs tried on a target and horizon.
 """
 
-import warnings
+import sys
 from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import numpy as np
 import pandas as pd
-import polars as pl
-import yfinance as yf
-from scipy import stats
 
-warnings.filterwarnings("ignore")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.correlation import market_data as md  # noqa: E402
+from src.correlation.validation import circular_shift_pvalue, forward_return, holm  # noqa: E402
 
-ROOT         = Path(__file__).resolve().parents[2]
-GRAVITY_PATH = ROOT / "data/features/la_gravity_2017_2022.parquet"
-EQUITY_PATH  = ROOT / "data/financial/equity_proxies_wide.parquet"
-TTC_DIR      = ROOT / "outputs/pinn_yearly"
-OUT_DIR      = ROOT / "outputs/financial"
-OUT_DIR.mkdir(parents=True, exist_ok=True)
-
+OUT_DIR   = md.OUT_DIR
 TARGETS   = ["MATX", "BDRY", "SBLK"]
 HORIZONS  = [5, 10, 21]
 MAX_LAG   = 60
 LAG_STEP  = 1          # fine granularity for the analysis
 
 
-# ── Loading ───────────────────────────────────────────────────────────────────
-
-def load_gravity() -> pd.DataFrame:
-    df = pl.read_parquet(GRAVITY_PATH).with_columns(
-        pl.col("date").str.to_date()
-    ).sort("date").to_pandas()
-    df["date"] = pd.to_datetime(df["date"])
-    return df.set_index("date")
-
-
-def load_prices(ticker: str) -> pd.Series:
-    if ticker in ("MATX", "BDRY", "DAC", "CMRE", "GSL"):
-        cached = pl.read_parquet(EQUITY_PATH).with_columns(
-            pl.col("date").str.to_date()
-        ).to_pandas()
-        cached["date"] = pd.to_datetime(cached["date"])
-        cached = cached.set_index("date")
-        if ticker in cached.columns:
-            return cached[ticker].dropna()
-    raw = yf.download(ticker, start="2017-01-01", end="2023-01-01",
-                      progress=False, auto_adjust=True)["Close"].squeeze()
-    raw.index = pd.to_datetime(raw.index)
-    return raw.dropna()
-
-
-def load_pinn_rho() -> pd.Series:
-    frames = []
-    for y in [2019, 2020, 2021, 2022]:
-        p = TTC_DIR / f"la_{y}_time_to_clear.parquet"
-        if p.exists():
-            df = pl.read_parquet(p).to_pandas()
-            df["date"] = pd.to_datetime(df["date"])
-            frames.append(df.set_index("date")["rho_pred"])
-    return pd.concat(frames).sort_index() if frames else pd.Series(dtype=float)
-
-
 # ── Feature engineering ───────────────────────────────────────────────────────
 
 def build_features(gravity: pd.DataFrame, pinn_rho: pd.Series) -> pd.DataFrame:
-    f = pd.DataFrame(index=gravity.index)
-    g = np.log1p(gravity["gravity_score"])
-
-    f["log_gravity"]      = g
-    f["gravity_raw"]      = gravity["gravity_score"]
-    f["gravity_ma7"]      = g.rolling(7,  min_periods=3).mean()
-    f["gravity_ma21"]     = g.rolling(21, min_periods=7).mean()
-
-    roll60_mean = g.rolling(60, min_periods=20).mean()
-    roll60_std  = g.rolling(60, min_periods=20).std().replace(0, np.nan)
-    f["gravity_zscore60"] = (g - roll60_mean) / roll60_std
-
-    f["gravity_delta5"]   = g.diff(5)
-    f["gravity_delta21"]  = g.diff(21)
-    f["log_waiting"]      = np.log1p(gravity["waiting_vessels"])
-    f["log_capacity"]     = np.log1p(gravity["total_capacity"])
-    f["congestion_flag"]  = (f["gravity_zscore60"] > 1.5).astype(float)
-    f["pinn_rho"]         = pinn_rho.reindex(f.index)
-
-    return f.dropna(subset=["gravity_zscore60"])
-
-
-def forward_return(prices: pd.Series, h: int) -> pd.Series:
-    return np.log(prices.shift(-h) / prices)
+    f = md.build_ais_features(gravity)
+    f["gravity_raw"]     = gravity["gravity_score"]
+    f["gravity_delta21"] = f["log_gravity"].diff(21)
+    f["pinn_rho"]        = pinn_rho.reindex(f.index)
+    return f
 
 
 # ── Lag scan ─────────────────────────────────────────────────────────────────
@@ -111,17 +52,20 @@ def lag_scan(features: pd.DataFrame, prices: pd.Series,
     for feat in feat_cols:
         series = features[feat]
         for lag in range(0, max_lag + 1, LAG_STEP):
-            merged = pd.concat([series.shift(lag), fwd], axis=1).dropna()
+            merged = series.shift(lag).to_frame().join(fwd, how="inner").dropna()
             if len(merged) < 30:
                 continue
-            r, p = stats.spearmanr(merged.iloc[:, 0], merged.iloc[:, 1])
+            r = merged.corr("spearman").iloc[0, 1]
+            p = circular_shift_pvalue(merged.iloc[:, 0], merged.iloc[:, 1], 2 * horizon)
             rows.append({
                 "feature": feat, "lag": lag,
                 "spearman_r": round(float(r), 4),
                 "p_value":    round(float(p), 4),
                 "n":          len(merged),
             })
-    return pd.DataFrame(rows)
+    scan = pd.DataFrame(rows)
+    scan["p_holm"] = holm(scan["p_value"]).round(4)
+    return scan
 
 
 # ── Heatmap ──────────────────────────────────────────────────────────────────
@@ -155,13 +99,11 @@ def pinn_episode_corr(features: pd.DataFrame, prices: pd.Series,
     rows = []
     for h in horizons:
         fwd = forward_return(prices, h)
-        merged = pd.concat([
-            features.loc[ep_mask, "pinn_rho"],
-            fwd.rename("fwd")
-        ], axis=1).dropna()
+        merged = features.loc[ep_mask, ["pinn_rho"]].join(fwd.rename("fwd"), how="inner").dropna()
         if len(merged) < 10:
             continue
-        r, p = stats.spearmanr(merged["pinn_rho"], merged["fwd"])
+        r = merged.corr("spearman").iloc[0, 1]
+        p = circular_shift_pvalue(merged["pinn_rho"], merged["fwd"], 2 * h)
         rows.append({
             "ticker": ticker, "horizon": h,
             "n_episode": len(merged),
@@ -176,8 +118,9 @@ def pinn_episode_corr(features: pd.DataFrame, prices: pd.Series,
 
 def main():
     print("Loading data...")
-    gravity  = load_gravity()
-    pinn_rho = load_pinn_rho()
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    gravity  = md.load_gravity()
+    pinn_rho = md.load_pinn()["rho_pred"]
     features = build_features(gravity, pinn_rho)
 
     base_feats = [
@@ -193,7 +136,7 @@ def main():
 
     for ticker in TARGETS:
         print(f"\n{'═'*60} {ticker}")
-        prices = load_prices(ticker)
+        prices = md.load_prices(ticker)
         if prices.empty:
             print(f"  [!] No data for {ticker}"); continue
 
@@ -219,7 +162,7 @@ def main():
                     "ticker": ticker, "horizon": h,
                     "feature": row["feature"], "lag": row["lag"],
                     "spearman_r": row["spearman_r"],
-                    "p_value": row["p_value"],
+                    "p_value": row["p_value"], "p_holm": row["p_holm"],
                 })
 
             # Top at lag 0 (instantaneous signal / nowcast)
