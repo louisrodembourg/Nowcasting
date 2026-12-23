@@ -10,6 +10,10 @@ builds the full pipeline, from **AIS data** (the transponder signal every large 
 broadcasts) to walk-forward market models. A later audit of its own market results overturned
 them, and the code that did it is part of the repository.
 
+<img src="docs/img/presentation.webp" alt="30-second presentation: the 2021 queue of cargo ships off Los Angeles, the first market result, the test on pure noise and the corrected answer" width="960">
+
+<sub>The project in 30 seconds. Ship positions are real AIS data; every figure is in [docs/validation](docs/validation/results.md) or in the figure below.</sub>
+
 ![Cargo ships and tankers in the port of Los Angeles / Long Beach on 2 October 2019 and 2 October 2021, and the count at anchor in 2021](docs/img/la_anchorage.png)
 
 ## Key results
