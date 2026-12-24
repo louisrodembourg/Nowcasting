@@ -1,88 +1,108 @@
-# Maritime Nowcasting — from ship tracking data to freight-market signals
+# Maritime Nowcasting: from ship tracking data to freight markets
 
 [![tests](https://github.com/louisrodembourg/Nowcasting/actions/workflows/tests.yml/badge.svg)](https://github.com/louisrodembourg/Nowcasting/actions/workflows/tests.yml)
 ![python](https://img.shields.io/badge/python-3.11+-blue)
 
-**Can raw vessel positions tell us how congested a port is, how long the congestion will last, and what it means for shipping stocks?**
+**Can raw vessel positions tell us how congested a port is, and does that say anything about shipping stocks?**
 
-https://github.com/user-attachments/assets/7461ec19-e6ea-482a-aeef-46c3900dfe78
+Short answer: yes for the port, no for the stocks. This academic project (March–June 2026)
+builds the full pipeline, from **AIS data** (the transponder signal every large ship
+broadcasts) to walk-forward market models. A later audit of its own market results overturned
+them, and the code that did it is part of the repository.
 
-This academic research project (March–June 2026) builds an end-to-end pipeline from **AIS data** (the transponder signal every large ship broadcasts) to an interpretable market alert:
+<img src="docs/img/presentation.webp" alt="30-second presentation: the 2021 queue of cargo ships off Los Angeles, the first market result, the test on pure noise and the corrected answer" width="960">
 
-> *"Congestion at port X should take N days to clear and move asset Z by Y%."*
+<sub>The project in 30 seconds. Ship positions are real AIS data; every figure is in [docs/validation](docs/validation/results.md) or in the figure below.</sub>
 
-**Key results** (Port of Los Angeles / Long Beach, strictly out-of-sample, [details](#results)):
+![Cargo ships and tankers in the port of Los Angeles / Long Beach on 2 October 2019 and 2 October 2021, and the count at anchor in 2021](docs/img/la_anchorage.png)
 
-- Port congestion measured from AIS forecasts 21-day returns of shipping equities: Spearman IC 0.08–0.12, all p < 0.05.
-- Physics helps where it should: for Matson (MATX), the physics-informed model lifts the 10-day IC from 0.076 to 0.103 (+37%), and to **0.25** on congestion-episode days.
-- A negative control (the dry-bulk carrier SBLK) behaves as expected, pointing to a container-specific channel rather than a macro factor.
+## Key results
 
-## The port, seen from AIS
+- **The 2021 backlog is measured from raw positions.** Cargo ships and tankers stopped at the
+  Los Angeles / Long Beach anchorage: 4 on 2 October 2019, **41 on 2 October 2021**, up from 17
+  in early January 2021.
+- **Congestion does not forecast shipping equities here.** The published 21-day IC of 0.111 on
+  Matson (p = 0.0001) becomes **0.039 (p = 0.84)** once features are lagged a day, training labels no longer overlap the
+  test period and the p-value accounts for overlapping returns. Of 72 pre-declared tests on five
+  stocks, none survives a multiple-testing correction.
+- **Why the first answer was wrong, quantified.** On simulated noise with the same length and
+  21-day horizon, the textbook p-value finds a "significant" signal **62 % of the time**. The
+  replacement used here: 6 %.
 
-![Port of Los Angeles / Long Beach: HDBSCAN clusters of stationary vessels on 2 October 2019 and 2 October 2021](docs/img/la_port_clusters.png)
+## The market question, answered twice
 
-Every large ship broadcasts its position every few seconds to minutes. The pipeline keeps
-one day of these positions at a time and asks a simple question: **which ships are stopped,
-and where?**
+![Information coefficients under the original and the corrected protocol](docs/img/results_ic.png)
 
-- **Stationary vessels** (speed under 1 knot, recomputed from consecutive positions) are
-  clustered every day with **HDBSCAN**, which copes with dense terminals and a sparse
-  open sea in the same pass.
-- A cluster that reaches the **anchorage** (orange dashed area) is labelled *waiting*;
-  any other is *docked*: berthed at the **terminals** (blue outline) or moored elsewhere.
-- Same calendar day, two years apart: **14 vessels in 3 waiting clusters in 2019, 171 in
-  11 clusters at the peak of the 2021 West Coast backlog.** The queue also spills beyond
-  the anchorage, out to sea.
+The first version used a chronological walk-forward and looked clean. Three things were wrong:
 
-The main case study is the **Port of Los Angeles / Long Beach, 2017–2024** (~2,800 days of
-NOAA AIS data). Houston (Hurricane Harvey) and the Suez Canal served as secondary test cases.
+1. **Label leakage.** A 21-day return starting on the last training day ends 21 days into the
+   test block. Dropping those labels (*purging*) alone takes the Matson IC from 0.111 to 0.041.
+2. **Overlapping returns.** Two consecutive 21-day returns share 20 days. 1,231 test days hold
+   about 58 independent observations, not 1,231.
+3. **An index bug.** The IC of 0.25 reported on "congestion episodes" was computed on days one
+   trading year away from the episodes.
 
-## Why
+![Share of pure noise declared significant, by p-value and horizon](docs/img/inference_false_positives.png)
 
-Supply-chain shocks show up **physically** before they show up in prices: ships pile up at anchor during the 2021 US West Coast backlog, Hurricane Harvey or the Red Sea crisis. AIS data captures that physical layer in near real time and is publicly available. The question is whether a robust, physically grounded congestion signal carries information that markets have not priced in yet.
+The corrected analysis was [written down before it was run](docs/validation/protocol.md). It
+also tests simpler and different uses of the signal, and reports all of them:
 
-![LA congestion seen from AIS](docs/img/la_congestion_overview.png)
+| Question | Result ([full tables](docs/validation/results.md)) |
+|---|---|
+| Returns, 5 stocks × 3 horizons, 5 models | 40 of 72 tests below 5 % with the textbook p-value, 5 with the corrected one, 0 after Holm |
+| Do AIS features improve on momentum and seasonality? | In 0 of 15 cases |
+| Do they improve a volatility forecast? | In 0 of 15 cases (worse in 8) |
+| Can congestion itself be forecast 7 to 28 days ahead? | 9 to 10 % lower error than persistence with a mean-reversion model, but the intervals include 0 |
 
-## Approach
+**What this does not say.** The test has little power: with 58 independent observations, a true
+correlation of 0.2 would be [detected 39 % of the time](docs/validation/inference.md). A small
+effect may exist; these data cannot show it.
+
+Every error found, in the market study and in the congestion measure itself, is listed in the
+[errata](docs/validation/errata.md). One example: the most congested day of the first version,
+171 "waiting" vessels, was inflated by small craft gathered off Huntington Beach on an air show
+weekend.
+
+## Pipeline
 
 | Phase | Method | Why this choice |
 |---|---|---|
-| **1. Ingestion** | DuckDB/Polars cleaning, kinematic filtering, daily **HDBSCAN** on stationary ships | Separates berthed ships from ships waiting at anchor. Copes with very uneven densities. |
-| **2. Disruption score** | KNN graph + **Laplace–Beltrami spectrum** over port zones → daily *gravity score* | Unsupervised. Learned on a calm baseline, then frozen to score crises. |
-| **3. Physics** | **Physics-informed neural network** constrained by the LWR traffic-flow law ∂ρ/∂t + ∂(ρv)/∂x = 0 | Fills sparse, noisy AIS coverage consistently with mass conservation. Yields density and speed fields and a time-to-clear. |
-| **4. Markets** | Walk-forward Ridge / XGBoost, a two-regime model (normal days vs. congestion episodes), **SHAP** | Strictly out-of-sample on time series. Every prediction can be explained. |
+| **1. Ingestion** | DuckDB/Polars cleaning, kinematic filtering, daily **HDBSCAN** on stationary ships (~2,800 days, 2017–2024) | Separates berthed ships from ships waiting at anchor. Copes with very uneven densities. |
+| **2. Disruption score** | KNN graph + **Laplace–Beltrami spectrum** over port zones → daily *gravity score* | Unsupervised summary of where and how long ships wait. |
+| **3. Physics** | **Physics-informed neural network** constrained by the LWR traffic-flow law ∂ρ/∂t + ∂(ρv)/∂x = 0 | Fills sparse, noisy AIS coverage consistently with mass conservation. Reconstructs finished episodes: it is fitted on whole windows, so it does not forecast. |
+| **4. Markets** | Purged walk-forward Ridge / XGBoost, circular-shift p-values, block-bootstrap intervals, Holm, **SHAP** | Inference that holds for overlapping returns, checked on simulated noise. |
 
-The PINN uses a Courant-number rescaling of the PDE residual, optional Fourier features and a curriculum warm-up of the physics loss.
+![LA congestion seen from AIS](docs/img/la_congestion_overview.png)
+
+The two pipeline outputs, 2017–2022. The top panel counts every vessel type in the selected zones, so its level is not
+the number of cargo ships waiting. 2023 and 2024 were scored with another selection of zones and are not comparable.
 
 ![PINN-reconstructed traffic fields](docs/img/la_pinn_fields.png)
 
-## Results
-
-![Out-of-sample information coefficients](docs/img/results_ic.png)
-
-- **The AIS signal is predictive.** Port congestion forecasts 21-day returns of shipping equities out-of-sample (Spearman IC 0.08–0.12 for MATX, BDRY and SBLK, all p < 0.05).
-- **Physics helps where it should.** For **Matson (MATX)**, a US–Pacific container carrier, the two-regime PINN model lifts the 10-day IC from 0.076 to 0.103 (+37%). On congestion-episode days alone, the IC reaches **0.25** (p < 0.001), with 60% directional accuracy at 21 days.
-- **Negative control.** The same signal *hurts* the dry-bulk carrier SBLK (episode IC −0.15). This is consistent with a container-specific transmission channel rather than a generic macro factor.
-- **Limitations.** Each PINN is fitted offline on its 90-day episode window, so there is some look-ahead inside episodes, and 2021 is confounded by COVID demand. Episode ICs are therefore upper bounds.
+The PINN uses a Courant-number rescaling of the PDE residual, optional Fourier features and a
+curriculum warm-up of the physics loss.
 
 ## Quickstart
 
 ```bash
 pip install -r requirements.txt     # Python 3.11+; PyTorch uses MPS on Apple Silicon, CUDA or CPU otherwise
-pytest                              # unit tests: LWR physics, AIS filtering, PINN summaries, XGBoost+SHAP
+pytest                              # leakage, alignment and p-value tests, LWR physics, AIS filtering
 
-# Demo without any data: time-to-clear regression + SHAP plots on synthetic episodes
-python src/correlation/ttc_xgb_shap.py --synthetic --output-dir outputs/demo
+# Without any data: false positives of the statistics on simulated noise (about 10 minutes)
+python scripts/validate_inference.py
 ```
 
 Full pipeline (run from the repository root; AIS data is downloaded from public NOAA archives):
 
 ```bash
 python scripts/run_phase1.py --location la --start 2019-01-01 --end 2019-12-31        # ① AIS + HDBSCAN + features
+python src/clustering/anchorage_count.py --location la --start 2018-01-01 --end 2024-10-31   # ① ships at anchor
 python src/manifold/manifold_pipeline.py --both --location la \
-    --baseline-start 2017-01-01 --baseline-end 2017-12-31 --start 2017-01-01 --end 2024-12-31   # ② gravity score
+    --baseline-start 2017-01-01 --baseline-end 2017-12-31 --start 2017-01-01 --end 2022-12-31   # ② gravity score
+cp data/features/la_gravity_daily.parquet data/features/la_gravity_2017_2022.parquet
 python src/pinns/pinn_pipeline.py --both --location la --warmup-epochs 500           # ③ PINN + time-to-clear
-python src/correlation/two_regime_model.py                                           # ④ market models
+python src/correlation/two_regime_model.py                                           # ④ original vs corrected protocol
+python scripts/run_phase4_results.py                                                 # ④ pre-declared analysis
 python scripts/make_readme_figures.py                                                # figures above
 ```
 
@@ -91,14 +111,15 @@ python scripts/make_readme_figures.py                                           
 ```
 src/
   ingestion/     NOAA AIS download, kinematic filter, trajectory interpolation
-  clustering/    daily HDBSCAN, 13 daily features, cluster maps
+  clustering/    daily HDBSCAN, 13 daily features, ships at anchor, cluster maps
   manifold/      gravity score (spectral manifold) + PCA/NMF baselines
   pinns/         LWR physics-informed network, episodic training and inference
-  correlation/   financial alignment, walk-forward models, two-regime model, SHAP
+  correlation/   validation.py (purged walk-forward, inference), market models, SHAP
   index/         freight / equity index download and plots
-scripts/         end-to-end runners and README figures
+scripts/         end-to-end runners, simulation study, README figures
 tests/           pytest suite (runs in CI)
-report/          LaTeX report section (French)
+docs/validation/ analysis plan, results, simulation study, errata
+report/          LaTeX report section (French), as submitted in June 2026
 suez_version/    exploratory Suez Canal variant
 ```
 

@@ -6,10 +6,11 @@ Inputs (produced by the pipeline, not versioned):
     data/zones/la_docked.geojson, data/features/la_waiting_zones.geojson   port zones
     data/external/ne_10m_land_v5.1.2.geojson          coastline (Natural Earth, public domain;
                                                       downloaded on first use)
-    data/features/la_gravity_all_years.parquet        Phase 2 — daily gravity score
+    data/features/la_anchorage_count.parquet          cargo ships and tankers at anchor
+                                                      (src/clustering/anchorage_count.py)
+    data/features/la_gravity_2017_2022.parquet        Phase 2 — daily gravity score
     data/features/pinn_la_episodes_profiles.parquet   Phase 3 — PINN fields ρ, v, q
-    outputs/financial/two_regime_results.csv          Phase 4 — global OOS ICs
-    outputs/financial/two_regime_by_regime.csv        Phase 4 — ICs per regime
+    outputs/financial/two_regime_results.csv          Phase 4 — original and corrected ICs
 
 Usage (from the repository root):
     python scripts/make_readme_figures.py
@@ -29,7 +30,11 @@ import polars as pl
 from matplotlib.patches import Polygon as PolygonPatch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from src.clustering.hdbscan_daily import ClusteringConfig, cluster_day, load_waiting_zones  # noqa: E402
+from src.clustering.anchorage_count import classify_vessels  # noqa: E402
+from src.clustering.hdbscan_daily import (  # noqa: E402
+    ClusteringConfig, _load_geojson_polygons, cluster_day, load_waiting_zones,
+)
+from src.correlation import market_data as md  # noqa: E402
 
 OUT_DIR = Path("docs/img")
 
@@ -145,11 +150,66 @@ def port_clusters() -> Path:
     return path
 
 
+ANCHORAGE_DAYS = ("2019-10-02", "2021-10-02")
+
+
+def anchorage() -> Path:
+    """Cargo ships and tankers in the port on two days, and the daily count at anchor."""
+    zones = [Path("data/features/la_waiting_zones.geojson"), Path("data/zones/la_docked.geojson")]
+    vessels = {
+        day: classify_vessels(
+            pl.read_parquet(f"data/parquet/la/la_{day.replace('-', '_')}.parquet",
+                            columns=["MMSI", "BaseDateTime", "LAT", "LON", "SOG", "VesselType"]),
+            *map(_load_geojson_polygons, zones)).to_pandas()
+        for day in ANCHORAGE_DAYS
+    }
+    count = pd.read_parquet("data/features/la_anchorage_count.parquet").set_index("date")["at_anchor"]
+    return plot_anchorage(vessels, count.loc["2021-01-01":"2021-10-02"], *map(_ring, zones))
+
+
+def plot_anchorage(vessels: dict[str, pd.DataFrame], count: pd.Series, anchorage_ring: np.ndarray,
+                   terminal_ring: np.ndarray) -> Path:
+    fig, axes = plt.subplots(1, 3, figsize=(13, 3.7), gridspec_kw={"wspace": 0.12})
+    styles = [("under_way", "#8c8a84", 12, "Under way or stopped elsewhere"), ("stopped_elsewhere", "#8c8a84", 12, None),
+              ("at_berth", BLUE, 16, "At a terminal"), ("at_anchor", ORANGE, 26, "Stopped at the anchorage")]
+    for ax, (day, df) in zip(axes, vessels.items()):
+        _land(ax)
+        ax.add_patch(PolygonPatch(anchorage_ring, closed=True, facecolor=ORANGE, alpha=0.07, zorder=1))
+        ax.add_patch(PolygonPatch(anchorage_ring, closed=True, fill=False, edgecolor=ORANGE, linestyle="--", lw=1.1, zorder=2))
+        ax.add_patch(PolygonPatch(terminal_ring, closed=True, fill=False, edgecolor=BLUE, lw=1.1, zorder=2))
+        for status, color, size, label in styles:
+            sub = df[df["status"] == status]
+            ax.scatter(sub["LON"], sub["LAT"], s=size, color=color, edgecolor=SURFACE, lw=0.4, zorder=4, label=label)
+        ax.set_title(f"{pd.Timestamp(day):%-d %B %Y}: {(df['status'] == 'at_anchor').sum()} at anchor", loc="left")
+        ax.set_xlim(*PORT_EXTENT[:2])
+        ax.set_ylim(*PORT_EXTENT[2:])
+        ax.set_aspect(1 / np.cos(np.radians(np.mean(PORT_EXTENT[2:]))))
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.grid(False)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="lower left", bbox_to_anchor=(0.12, -0.06), ncol=3,
+               frameon=False, fontsize=9)
+    count.index = pd.to_datetime(count.index)
+    axes[2].plot(count.index, count, color=ORANGE, lw=2)
+    axes[2].set_title("At anchor, Jan. to Oct. 2021", loc="left")
+    axes[2].set_ylim(0)
+    axes[2].xaxis.set_major_locator(mdates.MonthLocator(bymonth=(1, 4, 7, 10)))
+    axes[2].xaxis.set_major_formatter(mdates.DateFormatter("%b"))
+    fig.suptitle("Los Angeles / Long Beach: cargo ships and tankers seen from AIS",
+                 x=0.125, y=1.02, ha="left", fontsize=12, fontweight="bold", color=INK)
+    path = OUT_DIR / "la_anchorage.png"
+    fig.savefig(path)
+    plt.close(fig)
+    return path
+
+
 def congestion_overview() -> Path:
-    """Waiting vessels and gravity score, LA/Long Beach 2017–2024 (two panels, shared x)."""
-    df = pd.read_parquet("data/features/la_gravity_all_years.parquet")
-    df["date"] = pd.to_datetime(df["date"])
-    df = df.sort_values("date").set_index("date")
+    """Waiting vessels and gravity score, 2017–2022 (two panels, shared x).
+
+    2023 and 2024 are left out: their scores use another selection of zones, which holds 95 %
+    of the traffic instead of about 28 %, so both series jump on 1 January 2023.
+    """
+    df = md.load_gravity()
     waiting_ma = df["waiting_vessels"].rolling(30, min_periods=10).mean()
     gravity_ma = df["gravity_score"].rolling(30, min_periods=10).mean()
 
@@ -159,19 +219,20 @@ def congestion_overview() -> Path:
     for ax in (ax_wait, ax_grav):
         ax.axvspan(pd.Timestamp("2021-06-01"), pd.Timestamp("2022-07-31"), color=ORANGE, alpha=0.08, lw=0)
 
-    ax_wait.plot(df.index, df["waiting_vessels"], color=BLUE, lw=0.6, alpha=0.25)
     ax_wait.plot(waiting_ma.index, waiting_ma, color=BLUE, lw=2)
-    ax_wait.set_title("Vessels waiting at anchor (daily, 30-day mean)", loc="left")
-    ax_wait.text(pd.Timestamp("2021-06-15"), ax_wait.get_ylim()[1] * 0.92,
-                 "2021–22 West Coast backlog", color=INK_MUTED, fontsize=9, va="top")
+    ax_wait.set_ylim(0)
+    ax_wait.set_title("Vessels in waiting clusters, all vessel types (30-day mean)", loc="left")
+    ax_wait.text(pd.Timestamp("2021-05-15"), ax_wait.get_ylim()[1] * 0.96,
+                 "2021–22 West Coast backlog", color=INK_MUTED, fontsize=9, va="top", ha="right")
 
     ax_grav.plot(gravity_ma.index, gravity_ma, color=ORANGE, lw=2)
-    ax_grav.set_title("Manifold gravity score (30-day mean, unsupervised)", loc="left")
+    ax_grav.set_ylim(0)
+    ax_grav.set_title("Gravity score (30-day mean)", loc="left")
     ax_grav.xaxis.set_major_locator(mdates.YearLocator())
     ax_grav.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
     ax_grav.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v/1e3:.0f}k"))
 
-    fig.suptitle("Port of Los Angeles / Long Beach — congestion seen from AIS, 2017–2024",
+    fig.suptitle("Port of Los Angeles / Long Beach: pipeline outputs, 2017–2022",
                  x=0.01, ha="left", fontsize=12, fontweight="bold", color=INK)
     fig.tight_layout()
     path = OUT_DIR / "la_congestion_overview.png"
@@ -209,44 +270,29 @@ def pinn_fields() -> Path:
 
 
 def results_ic() -> Path:
-    """Out-of-sample Spearman IC: AIS baseline vs two-regime (PINN) model, plus episode days."""
-    res = pd.read_csv("outputs/financial/two_regime_results.csv")
-    reg = pd.read_csv("outputs/financial/two_regime_by_regime.csv")
-    cases = [("MATX", 10), ("MATX", 21), ("BDRY", 21), ("SBLK", 10)]
-
-    def ic(frame, target, horizon, **filters):
-        sub = frame[(frame["target"] == target) & (frame["horizon"] == horizon)]
-        for key, value in filters.items():
-            sub = sub[sub[key] == value]
-        return float(sub["IC_spearman"].iloc[0])
-
-    labels = [f"{t}\n{h}-day" for t, h in cases]
-    baseline = [ic(res, t, h, model="Baseline") for t, h in cases]
-    two_regime = [ic(res, t, h, model="2Regime") for t, h in cases]
-    episode = [ic(reg, t, h, regime="episode") for t, h in cases]
-
-    x = np.arange(len(cases))
-    width = 0.26
+    """Baseline IC under the original and the corrected protocol, with the corrected interval."""
+    res = pd.read_csv(md.OUT_DIR / "two_regime_results.csv")
+    res = res[res["model"] == "Baseline"].set_index(["protocol", "target", "horizon"])
+    cases = [(t, h) for t in ("MATX", "BDRY") for h in (5, 10, 21)]
+    x, width = np.arange(len(cases)), 0.36
     fig, ax = plt.subplots(figsize=(8.5, 3.8))
-    series = [
-        (baseline, "AIS baseline (all days)", BLUE, 1.0, None),
-        (two_regime, "Two-regime + PINN (all days)", ORANGE, 1.0, None),
-        (episode, "Two-regime + PINN (congestion episodes only)", ORANGE, 0.45, "////"),
-    ]
-    for i, (values, name, color, alpha, hatch) in enumerate(series):
-        bars = ax.bar(x + (i - 1) * width, values, width * 0.92, color=color, alpha=alpha,
-                      hatch=hatch, edgecolor=SURFACE if hatch is None else color, linewidth=0, label=name)
-        for bar, value in zip(bars, values):
-            y = value + (0.006 if value >= 0 else -0.006)
-            ax.text(bar.get_x() + bar.get_width() / 2, y, f"{value + 0.0:.2f}".replace("-0.00", "0.00"), ha="center",
-                    va="bottom" if value >= 0 else "top", fontsize=8, color=INK_MUTED)
+    for offset, protocol, color, label in ((-0.2, "original", "#b5b3ad", "Original protocol"),
+                                           (0.2, "corrected", BLUE, "Corrected protocol, 95 % interval")):
+        rows = [res.loc[(protocol, *case)] for case in cases]
+        ic = np.array([r["IC_spearman"] for r in rows])
+        ax.bar(x + offset, ic, width, color=color, label=label)
+        if protocol == "corrected":
+            low, high = (np.array([r[c] for r in rows]) for c in ("ci_low", "ci_high"))
+            ax.errorbar(x + offset, ic, yerr=[ic - low, high - ic], fmt="none", ecolor=INK_MUTED, lw=1.2, capsize=3)
+        else:
+            for xi, value in zip(x + offset, ic):
+                ax.text(xi, value + 0.006, f"{value:.2f}", ha="center", fontsize=8.5, color=INK_MUTED)
     ax.axhline(0, color=INK_MUTED, lw=0.8)
-    ax.set_xticks(x, labels)
-    ax.set_ylabel("Spearman IC (out-of-sample)")
+    ax.set_xticks(x, [f"{t}\n{h}-day" for t, h in cases])
+    ax.set_ylabel("Spearman IC (walk-forward)")
     ax.grid(axis="x", visible=False)
-    ax.legend(frameon=False, fontsize=8.5, loc="upper right")
-    ax.set_title("Predicting forward returns of shipping equities from LA port congestion",
-                 loc="left")
+    ax.legend(frameon=False, fontsize=9, loc="upper left")
+    ax.set_title("Forward returns of shipping equities from port congestion: no detectable signal", loc="left")
     fig.tight_layout()
     path = OUT_DIR / "results_ic.png"
     fig.savefig(path)
@@ -256,5 +302,5 @@ def results_ic() -> Path:
 
 if __name__ == "__main__":
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    for make in (port_clusters, congestion_overview, pinn_fields, results_ic):
+    for make in (anchorage, port_clusters, congestion_overview, pinn_fields, results_ic):
         print("saved", make())

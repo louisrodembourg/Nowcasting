@@ -51,7 +51,7 @@ import pandas as pd
 import torch
 from scipy import stats
 
-from src.pinns.lwr_pinn import LWRPINN, get_device
+from src.pinns.lwr_pinn import LWRPINN
 from src.pinns.pinn_pipeline import (
     Episode,
     LOCATION_DEFAULTS,
@@ -317,8 +317,9 @@ def build_events_from_gravity(
     --gravity-only mode: build the episode dataset directly from the
     gravity parquet, without loading AIS data or running the PINN.
 
-    TTC = observed episode duration (duration_fallback).
-    Gravity score = max score over the episode.
+    TTC = observed episode duration (duration_fallback): only known once the episode is over,
+    so it describes past episodes and is not a predictor available at start_date.
+    Gravity score = score of the first day, as in build_events_dataset.
 
     Advantage: processes whole years in a few seconds.
     Typical use: long periods (2021-2024) when the AIS parquets have
@@ -386,7 +387,7 @@ def build_events_from_gravity(
         if dur >= min_episode_days:
             start_d = ep_df["date"].iloc[0].date()
             end_d   = ep_df["date"].iloc[-1].date()
-            g_score = float(ep_df["gravity_score"].max())
+            g_score = float(ep_df["gravity_score"].iloc[0])   # known at start_date, unlike the maximum
             ep_id   = f"{location}_{str(start_d).replace('-', '')}_{str(end_d).replace('-', '')}"
 
             records.append({

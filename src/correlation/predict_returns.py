@@ -25,10 +25,10 @@ Models:
   - Ridge regression (baseline, interpretable)
   - XGBoost (non-linear)
 
-Walk-forward validation:
-  - Initial train: 252 trading days (~1 year)
-  - Test blocks: 63 days (1 quarter), rolling forward
-  - Metrics: IC (rank corr), directional accuracy, RMSE, Sharpe of long-short
+Walk-forward validation (src/correlation/validation.py):
+  - Initial train: 252 trading days (~1 year), test blocks: 63 days, purge = horizon
+  - Features lagged one day
+  - Metrics: IC with overlap-aware p-values, directional accuracy, Sharpe of long-short
 
 Horizons: 5, 10, 21 trading days
 
@@ -39,127 +39,43 @@ Usage:
 
 import argparse
 import logging
-import warnings
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import polars as pl
-import yfinance as yf
-from scipy import stats
+from sklearn.linear_model import Ridge
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from xgboost import XGBRegressor
 
-warnings.filterwarnings("ignore")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.correlation import market_data as md  # noqa: E402
+from src.correlation.validation import forward_return, holm, ic_inference, walk_forward_predict  # noqa: E402
+
 log = logging.getLogger(__name__)
 
-# ── Paths ─────────────────────────────────────────────────────────────────────
-ROOT = Path(__file__).resolve().parents[2]
-GRAVITY_PATH = ROOT / "data/features/la_gravity_2017_2022.parquet"
-EQUITY_PATH  = ROOT / "data/financial/equity_proxies_wide.parquet"
-OUT_DIR      = ROOT / "outputs/financial"
-
-# ── Config ────────────────────────────────────────────────────────────────────
-HORIZONS = [5, 10, 21]
+HORIZONS     = [5, 10, 21]
+FEATURE_COLS = md.AIS_COLS
+OUT_DIR      = md.OUT_DIR
 
 TARGETS = {
-    "BDRY":  ("BDRY",  "Breakwave Dry Bulk ETF"),
-    "SBLK":  ("SBLK",  "Star Bulk Carriers"),
-    "MATX":  ("MATX",  "Matson Inc"),
-    "DAC":   ("DAC",   "Danaos Corp"),
-    "CMRE":  ("CMRE",  "Costamare"),
-    "GSL":   ("GSL",   "Global Ship Lease"),
-    "COMBO": (None,    "Equal-weight basket MATX+DAC+CMRE+GSL"),
+    "BDRY":  "Breakwave Dry Bulk ETF",
+    "SBLK":  "Star Bulk Carriers",
+    "MATX":  "Matson Inc",
+    "DAC":   "Danaos Corp",
+    "CMRE":  "Costamare",
+    "GSL":   "Global Ship Lease",
+    "COMBO": "Equal-weight basket MATX+DAC+CMRE+GSL",
 }
 
-FEATURE_COLS = [
-    "log_gravity",
-    "gravity_ma7",
-    "gravity_ma21",
-    "gravity_zscore60",
-    "gravity_delta5",
-    "log_waiting",
-    "log_capacity",
-    "congestion_flag",
-]
+XGB_PARAMS = dict(n_estimators=200, max_depth=3, learning_rate=0.05, subsample=0.8,
+                  colsample_bytree=0.8, random_state=42, verbosity=0)
 
-
-# ══════════════════════════════════════════════════════════════════════════════
-# DATA LOADING
-# ══════════════════════════════════════════════════════════════════════════════
-
-def load_gravity() -> pd.DataFrame:
-    df = (
-        pl.read_parquet(GRAVITY_PATH)
-        .with_columns(pl.col("date").str.to_date().alias("date"))
-        .sort("date")
-        .to_pandas()
-    )
-    df["date"] = pd.to_datetime(df["date"])
-    df = df.set_index("date")
-    return df
-
-
-def load_equity_prices() -> pd.DataFrame:
-    """Load equity prices: cached parquet + yfinance for SBLK."""
-    cached = (
-        pl.read_parquet(EQUITY_PATH)
-        .with_columns(pl.col("date").str.to_date().alias("date"))
-        .to_pandas()
-    )
-    cached["date"] = pd.to_datetime(cached["date"])
-    cached = cached.set_index("date")
-
-    # Fetch SBLK from yfinance (not in cached parquet)
-    log.info("Fetching SBLK from yfinance...")
-    try:
-        sblk = yf.download("SBLK", start="2017-01-01", end="2023-01-01",
-                            progress=False, auto_adjust=True)["Close"]
-        sblk.name = "SBLK"
-        sblk.index = pd.to_datetime(sblk.index)
-        if hasattr(sblk, "squeeze"):
-            sblk = sblk.squeeze()
-        cached = cached.join(sblk, how="left")
-        log.info("SBLK fetched: %d rows", sblk.notna().sum())
-    except Exception as exc:
-        log.warning("SBLK fetch failed: %s", exc)
-        cached["SBLK"] = np.nan
-
-    return cached
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# FEATURE ENGINEERING
-# ══════════════════════════════════════════════════════════════════════════════
-
-def build_features(gravity: pd.DataFrame) -> pd.DataFrame:
-    """Build AIS feature matrix from raw gravity data."""
-    f = pd.DataFrame(index=gravity.index)
-
-    g = np.log1p(gravity["gravity_score"])
-    f["log_gravity"]      = g
-    f["gravity_ma7"]      = g.rolling(7,  min_periods=3).mean()
-    f["gravity_ma21"]     = g.rolling(21, min_periods=7).mean()
-
-    roll60_mean = g.rolling(60, min_periods=20).mean()
-    roll60_std  = g.rolling(60, min_periods=20).std().replace(0, np.nan)
-    f["gravity_zscore60"] = (g - roll60_mean) / roll60_std
-
-    f["gravity_delta5"]   = g.diff(5)
-    f["log_waiting"]      = np.log1p(gravity["waiting_vessels"])
-    f["log_capacity"]     = np.log1p(gravity["total_capacity"])
-    f["congestion_flag"]  = (f["gravity_zscore60"] > 1.5).astype(float)
-
-    # Drop the burn-in period (first 60 days with NaN rolling stats)
-    f = f.dropna(subset=["gravity_zscore60"])
-    return f
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# RETURN COMPUTATION
-# ══════════════════════════════════════════════════════════════════════════════
-
-def compute_forward_returns(prices: pd.Series, horizon: int) -> pd.Series:
-    """Log return from t to t+horizon (in trading days)."""
-    return np.log(prices.shift(-horizon) / prices)
+MODELS = {
+    "Ridge":   lambda: make_pipeline(StandardScaler(), Ridge(alpha=1.0)),
+    "XGBoost": lambda: XGBRegressor(**XGB_PARAMS),
+}
 
 
 def build_combo(equity: pd.DataFrame) -> pd.Series:
@@ -174,333 +90,42 @@ def build_combo(equity: pd.DataFrame) -> pd.Series:
     return combo
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# WALK-FORWARD VALIDATION
-# ══════════════════════════════════════════════════════════════════════════════
-
-def walk_forward_ridge(
-    X: np.ndarray,
-    y: np.ndarray,
-    dates: pd.DatetimeIndex,
-    init_train: int = 252,
-    test_block: int = 63,
-) -> dict:
-    """
-    Expanding-window walk-forward Ridge regression.
-    Returns dict with oos_pred, oos_actual, oos_dates.
-    """
-    from sklearn.linear_model import Ridge
-    from sklearn.preprocessing import StandardScaler
-
-    n = len(X)
-    oos_pred, oos_actual, oos_dates_list = [], [], []
-
-    start = init_train
-    while start < n:
-        end = min(start + test_block, n)
-
-        X_train, y_train = X[:start], y[:start]
-        X_test,  y_test  = X[start:end], y[start:end]
-
-        mask_tr = ~(np.isnan(X_train).any(axis=1) | np.isnan(y_train))
-        mask_te = ~(np.isnan(X_test).any(axis=1)  | np.isnan(y_test))
-
-        if mask_tr.sum() < 50 or mask_te.sum() == 0:
-            start += test_block
-            continue
-
-        scaler = StandardScaler()
-        Xtr = scaler.fit_transform(X_train[mask_tr])
-        Xte = scaler.transform(X_test[mask_te])
-
-        model = Ridge(alpha=1.0)
-        model.fit(Xtr, y_train[mask_tr])
-        preds = model.predict(Xte)
-
-        oos_pred.extend(preds.tolist())
-        oos_actual.extend(y_test[mask_te].tolist())
-        oos_dates_list.extend(dates[start:end][mask_te].tolist())
-
-        start += test_block
-
-    return {
-        "oos_pred":   np.array(oos_pred),
-        "oos_actual": np.array(oos_actual),
-        "oos_dates":  pd.DatetimeIndex(oos_dates_list),
-    }
+def load_target(name: str) -> pd.Series:
+    if name != "COMBO":
+        return md.load_prices(name)
+    return build_combo(pd.concat([md.load_prices(t) for t in ("MATX", "DAC", "CMRE", "GSL")], axis=1))
 
 
-def walk_forward_xgb(
-    X: np.ndarray,
-    y: np.ndarray,
-    dates: pd.DatetimeIndex,
-    init_train: int = 252,
-    test_block: int = 63,
-) -> dict:
-    """Expanding-window walk-forward XGBoost."""
-    try:
-        from xgboost import XGBRegressor
-    except ImportError:
-        return {}
-
-    n = len(X)
-    oos_pred, oos_actual, oos_dates_list = [], [], []
-
-    start = init_train
-    while start < n:
-        end = min(start + test_block, n)
-
-        X_train, y_train = X[:start], y[:start]
-        X_test,  y_test  = X[start:end], y[start:end]
-
-        mask_tr = ~(np.isnan(X_train).any(axis=1) | np.isnan(y_train))
-        mask_te = ~(np.isnan(X_test).any(axis=1)  | np.isnan(y_test))
-
-        if mask_tr.sum() < 50 or mask_te.sum() == 0:
-            start += test_block
-            continue
-
-        model = XGBRegressor(
-            n_estimators=200,
-            max_depth=3,
-            learning_rate=0.05,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            random_state=42,
-            verbosity=0,
-        )
-        model.fit(X_train[mask_tr], y_train[mask_tr])
-        preds = model.predict(X_test[mask_te])
-
-        oos_pred.extend(preds.tolist())
-        oos_actual.extend(y_test[mask_te].tolist())
-        oos_dates_list.extend(dates[start:end][mask_te].tolist())
-
-        start += test_block
-
-    return {
-        "oos_pred":   np.array(oos_pred),
-        "oos_actual": np.array(oos_actual),
-        "oos_dates":  pd.DatetimeIndex(oos_dates_list),
-    }
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# METRICS
-# ══════════════════════════════════════════════════════════════════════════════
-
-def compute_metrics(pred: np.ndarray, actual: np.ndarray, label: str) -> dict:
-    """IC, directional accuracy, RMSE, Sharpe of long-short signal."""
-    valid = ~(np.isnan(pred) | np.isnan(actual))
-    p, a = pred[valid], actual[valid]
-    n = len(p)
-
-    if n < 10:
-        return {"label": label, "n": n, "note": "insufficient data"}
-
-    ic_pearson,  p_pval  = stats.pearsonr(p, a)
-    ic_spearman, sp_pval = stats.spearmanr(p, a)
-
-    dir_acc = np.mean(np.sign(p) == np.sign(a))
-    rmse    = float(np.sqrt(np.mean((p - a) ** 2)))
-
-    # Long-short: long when pred > median, short otherwise
-    threshold = np.median(p)
-    ls_ret = np.where(p > threshold, a, -a)
-    sharpe = float(np.mean(ls_ret) / (np.std(ls_ret) + 1e-10) * np.sqrt(252))
-
-    return {
-        "label":         label,
-        "n_oos":         n,
-        "IC_pearson":    round(float(ic_pearson),  4),
-        "p_pearson":     round(float(p_pval),      4),
-        "IC_spearman":   round(float(ic_spearman), 4),
-        "p_spearman":    round(float(sp_pval),     4),
-        "dir_accuracy":  round(float(dir_acc),     4),
-        "rmse":          round(rmse,               6),
-        "ls_sharpe_ann": round(float(sharpe),      4),
-    }
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# LAG SCAN (brute-force correlation over lags 0–60)
-# ══════════════════════════════════════════════════════════════════════════════
-
-def lag_scan(
-    features: pd.DataFrame,
-    prices: pd.Series,
-    horizon: int,
-    max_lag: int = 60,
-) -> pd.DataFrame:
-    """
-    For each lag k (0..max_lag), compute Spearman(feature[t-k], fwd_return[t]).
-    Identifies whether signal leads or is concurrent.
-    """
-    fwd_ret = compute_forward_returns(prices, horizon)
-    results = []
-
-    for feat in FEATURE_COLS:
-        for lag in range(0, max_lag + 1, 5):
-            merged = pd.DataFrame({
-                "feat":    features[feat].shift(lag),
-                "fwd_ret": fwd_ret,
-            }).dropna()
-            if len(merged) < 30:
-                continue
-            r, p = stats.spearmanr(merged["feat"], merged["fwd_ret"])
-            results.append({
-                "feature": feat,
-                "lag":     lag,
-                "spearman_r": round(float(r), 4),
-                "p_value":    round(float(p), 4),
-                "n":          len(merged),
-            })
-
-    return pd.DataFrame(results)
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# MAIN PIPELINE
-# ══════════════════════════════════════════════════════════════════════════════
-
-def run(target_key: str = "ALL", horizons: list[int] = None) -> pd.DataFrame:
-    if horizons is None:
-        horizons = HORIZONS
-
+def run(target_key: str = "ALL", horizons: list[int] | None = None) -> pd.DataFrame:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    log.info("Loading gravity data...")
-    gravity  = load_gravity()
-    features = build_features(gravity)
-
-    log.info("Loading equity prices...")
-    equity = load_equity_prices()
-
-    # Build COMBO synthetic price
-    equity["COMBO"] = build_combo(equity)
-
-    targets_to_run = list(TARGETS.keys()) if target_key == "ALL" else [target_key]
-
-    all_results = []
-
-    for tgt in targets_to_run:
-        ticker, description = TARGETS[tgt]
-        col = tgt if tgt in equity.columns else ticker
-
-        if col not in equity.columns:
-            log.warning("Target %s not in equity data, skipping.", tgt)
+    features = md.build_ais_features(md.load_gravity())
+    rows = []
+    for name in TARGETS if target_key == "ALL" else [target_key]:
+        prices = load_target(name)
+        if prices.empty:
+            log.warning("No prices for %s: skipped", name)
             continue
-
-        prices = equity[col].dropna()
-        log.info("\n%s %s (%s) — %d price points", "─"*60, tgt, description, len(prices))
-
-        for h in horizons:
-            fwd_ret = compute_forward_returns(prices, h)
-
-            # Align on business days that exist in both feature and return series
-            merged = features[FEATURE_COLS].join(fwd_ret.rename("fwd_ret"), how="inner").dropna(subset=["fwd_ret"])
-
-            X = merged[FEATURE_COLS].values
-            y = merged["fwd_ret"].values
-            dates = merged.index
-
-            n_obs = (~np.isnan(y)).sum()
-            log.info("  Horizon %dd | aligned obs = %d", h, n_obs)
-
-            if n_obs < 300:
-                log.warning("  Insufficient data for %s h=%d (%d obs)", tgt, h, n_obs)
+        for h in horizons or HORIZONS:
+            table = md.align_with_returns(features, forward_return(prices, h), md.AIS_LAG_DAYS)
+            if len(table) < 300:
+                log.warning("Not enough observations for %s h=%d", name, h)
                 continue
+            X, y = table[FEATURE_COLS].to_numpy(), table["fwd_ret"].to_numpy()
+            for model, make_model in MODELS.items():
+                pred = walk_forward_predict(X, y, make_model, embargo=h)
+                rows.append({"target": name, "horizon": h, "model": model, **ic_inference(pred, y, h)})
+            if h == 10:
+                compute_shap_analysis(X, y, table.index, FEATURE_COLS, name, h)
 
-            # ── Walk-forward Ridge ────────────────────────────────────────
-            ridge_res = walk_forward_ridge(X, y, dates)
-            if len(ridge_res.get("oos_pred", [])) > 10:
-                ridge_metrics = compute_metrics(
-                    ridge_res["oos_pred"], ridge_res["oos_actual"],
-                    f"Ridge | {tgt} | h={h}d"
-                )
-                ridge_metrics.update({"target": tgt, "horizon": h, "model": "Ridge"})
-                all_results.append(ridge_metrics)
-
-                log.info(
-                    "  Ridge OOS: IC_pearson=%.3f (p=%.3f) | IC_spearman=%.3f (p=%.3f) "
-                    "| DirAcc=%.3f | Sharpe=%.3f | n=%d",
-                    ridge_metrics["IC_pearson"],   ridge_metrics["p_pearson"],
-                    ridge_metrics["IC_spearman"],  ridge_metrics["p_spearman"],
-                    ridge_metrics["dir_accuracy"], ridge_metrics["ls_sharpe_ann"],
-                    ridge_metrics["n_oos"],
-                )
-
-            # ── Walk-forward XGBoost ──────────────────────────────────────
-            xgb_res = walk_forward_xgb(X, y, dates)
-            if len(xgb_res.get("oos_pred", [])) > 10:
-                xgb_metrics = compute_metrics(
-                    xgb_res["oos_pred"], xgb_res["oos_actual"],
-                    f"XGB | {tgt} | h={h}d"
-                )
-                xgb_metrics.update({"target": tgt, "horizon": h, "model": "XGBoost"})
-                all_results.append(xgb_metrics)
-
-                log.info(
-                    "  XGB   OOS: IC_pearson=%.3f (p=%.3f) | IC_spearman=%.3f (p=%.3f) "
-                    "| DirAcc=%.3f | Sharpe=%.3f | n=%d",
-                    xgb_metrics["IC_pearson"],   xgb_metrics["p_pearson"],
-                    xgb_metrics["IC_spearman"],  xgb_metrics["p_spearman"],
-                    xgb_metrics["dir_accuracy"], xgb_metrics["ls_sharpe_ann"],
-                    xgb_metrics["n_oos"],
-                )
-
-        # ── SHAP analysis (horizon=10d only, to avoid redundancy) ──
-        if 10 in horizons:
-            h_shap = 10
-            fwd_ret_shap = compute_forward_returns(prices, h_shap)
-            merged_shap = features[FEATURE_COLS].join(fwd_ret_shap.rename("fwd_ret"), how="inner").dropna(subset=["fwd_ret"])
-            if len(merged_shap) >= 50:
-                compute_shap_analysis(
-                    X=merged_shap[FEATURE_COLS].values,
-                    y=merged_shap["fwd_ret"].values,
-                    dates=merged_shap.index,
-                    feature_names=FEATURE_COLS,
-                    target_label=tgt,
-                    horizon=h_shap,
-                )
-
-        # ── Lag scan on best horizon ──────────────────────────────────────
-        log.info("  Lag scan (h=10d, lags 0-60)...")
-        lag_df = lag_scan(features, prices, horizon=10, max_lag=60)
-        best_by_feat = (
-            lag_df.loc[lag_df["spearman_r"].abs().groupby(lag_df["feature"]).idxmax()]
-            .sort_values("spearman_r", key=abs, ascending=False)
-        )
-        log.info("  Best lags:\n%s", best_by_feat[["feature", "lag", "spearman_r", "p_value"]].to_string(index=False))
-
-    results_df = pd.DataFrame(all_results)
-    if results_df.empty:
+    results = pd.DataFrame(rows)
+    if results.empty:
         log.warning("No results computed.")
-        return results_df
-
-    # ── Summary table ─────────────────────────────────────────────────────────
-    print("\n" + "="*90)
-    print("PHASE 4 — FIRST PASS PREDICTION RESULTS (out-of-sample walk-forward)")
-    print("="*90)
-    print(f"{'Target':<8} {'H':>4} {'Model':<8} {'IC_pearson':>10} {'p':>6} {'IC_spearman':>12} {'p':>6} {'DirAcc':>8} {'Sharpe':>8} {'n_oos':>6}")
-    print("─"*90)
-    for _, row in results_df.sort_values(["target", "horizon", "model"]).iterrows():
-        flag = " ★" if abs(row.get("IC_spearman", 0)) > 0.05 and row.get("p_spearman", 1) < 0.1 else ""
-        print(
-            f"{row['target']:<8} {int(row['horizon']):>4} {row['model']:<8} "
-            f"{row['IC_pearson']:>10.4f} {row['p_pearson']:>6.3f} "
-            f"{row['IC_spearman']:>12.4f} {row['p_spearman']:>6.3f} "
-            f"{row['dir_accuracy']:>8.3f} {row['ls_sharpe_ann']:>8.3f} "
-            f"{int(row['n_oos']):>6}{flag}"
-        )
-    print("="*90)
-    print("★ = IC_spearman > 0.05 and p < 0.10")
-
-    out_path = OUT_DIR / "firstpass_results.csv"
-    results_df.to_csv(out_path, index=False)
-    log.info("Results saved to %s", out_path)
-
-    return results_df
+        return results
+    results["p_holm"] = holm(results["p_shift"].to_numpy())
+    print(results.sort_values(["target", "horizon", "model"]).to_string(index=False))
+    results.to_csv(OUT_DIR / "firstpass_results.csv", index=False)
+    log.info("Results saved to %s", OUT_DIR / "firstpass_results.csv")
+    return results
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -525,11 +150,10 @@ def compute_shap_analysis(
         outputs/financial/shap_{target}_{horizon}d_waterfall.png — local explanation
     """
     try:
-        import shap
-        from xgboost import XGBRegressor
-        import matplotlib.pyplot as plt
         import matplotlib
         matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import shap
     except ImportError as e:
         log.warning("SHAP unavailable (%s) — pip install shap", e)
         return
@@ -541,10 +165,7 @@ def compute_shap_analysis(
         log.warning("SHAP: not enough data for %s h=%dd", target_label, horizon)
         return
 
-    model = XGBRegressor(
-        n_estimators=200, max_depth=3, learning_rate=0.05,
-        subsample=0.8, colsample_bytree=0.8, random_state=42, verbosity=0,
-    )
+    model = XGBRegressor(**XGB_PARAMS)
     model.fit(X_clean, y_clean)
 
     explainer = shap.TreeExplainer(model)

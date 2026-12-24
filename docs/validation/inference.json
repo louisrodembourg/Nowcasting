@@ -1,0 +1,192 @@
+{
+  "command": "python scripts/validate_inference.py --n-sim 1000 --n-sim-pipeline 300 --seed 0",
+  "seed": 0,
+  "n_sim": 1000,
+  "n_sim_pipeline": 300,
+  "pvalues": [
+    {
+      "phi": 0.9,
+      "horizon": 5,
+      "fpr_iid": 0.322,
+      "fpr_hac": 0.065,
+      "fpr_shift": 0.043,
+      "share_abs_ic_above_published": 0.046
+    },
+    {
+      "phi": 0.9,
+      "horizon": 10,
+      "fpr_iid": 0.461,
+      "fpr_hac": 0.086,
+      "fpr_shift": 0.065,
+      "share_abs_ic_above_published": 0.139
+    },
+    {
+      "phi": 0.9,
+      "horizon": 21,
+      "fpr_iid": 0.568,
+      "fpr_hac": 0.081,
+      "fpr_shift": 0.053,
+      "share_abs_ic_above_published": 0.247
+    },
+    {
+      "phi": 0.97,
+      "horizon": 5,
+      "fpr_iid": 0.371,
+      "fpr_hac": 0.076,
+      "fpr_shift": 0.061,
+      "share_abs_ic_above_published": 0.074
+    },
+    {
+      "phi": 0.97,
+      "horizon": 10,
+      "fpr_iid": 0.506,
+      "fpr_hac": 0.073,
+      "fpr_shift": 0.048,
+      "share_abs_ic_above_published": 0.195
+    },
+    {
+      "phi": 0.97,
+      "horizon": 21,
+      "fpr_iid": 0.617,
+      "fpr_hac": 0.076,
+      "fpr_shift": 0.058,
+      "share_abs_ic_above_published": 0.338
+    },
+    {
+      "phi": 0.99,
+      "horizon": 5,
+      "fpr_iid": 0.372,
+      "fpr_hac": 0.086,
+      "fpr_shift": 0.06,
+      "share_abs_ic_above_published": 0.081
+    },
+    {
+      "phi": 0.99,
+      "horizon": 10,
+      "fpr_iid": 0.531,
+      "fpr_hac": 0.071,
+      "fpr_shift": 0.056,
+      "share_abs_ic_above_published": 0.202
+    },
+    {
+      "phi": 0.99,
+      "horizon": 21,
+      "fpr_iid": 0.645,
+      "fpr_hac": 0.095,
+      "fpr_shift": 0.067,
+      "share_abs_ic_above_published": 0.379
+    }
+  ],
+  "pipeline": [
+    {
+      "horizon": 5,
+      "protocol": "corrected",
+      "mean_ic": -0.01327449782815878,
+      "se": 0.003263635798525522,
+      "fpr_iid": 0.33,
+      "fpr_shift": 0.08333333333333333
+    },
+    {
+      "horizon": 5,
+      "protocol": "original",
+      "mean_ic": -0.010543679341808849,
+      "se": 0.003256616787330113,
+      "fpr_iid": 0.3466666666666667,
+      "fpr_shift": 0.08333333333333333
+    },
+    {
+      "horizon": 10,
+      "protocol": "corrected",
+      "mean_ic": -0.02061196169200352,
+      "se": 0.004469111248240666,
+      "fpr_iid": 0.48,
+      "fpr_shift": 0.06
+    },
+    {
+      "horizon": 10,
+      "protocol": "original",
+      "mean_ic": -0.014781956279128036,
+      "se": 0.004396419595682456,
+      "fpr_iid": 0.46,
+      "fpr_shift": 0.06
+    },
+    {
+      "horizon": 21,
+      "protocol": "corrected",
+      "mean_ic": -0.03256834379070238,
+      "se": 0.006127249825403606,
+      "fpr_iid": 0.69,
+      "fpr_shift": 0.06666666666666667
+    },
+    {
+      "horizon": 21,
+      "protocol": "original",
+      "mean_ic": -0.0185519606081336,
+      "se": 0.006113986880108781,
+      "fpr_iid": 0.6766666666666666,
+      "fpr_shift": 0.05333333333333334
+    }
+  ],
+  "power": [
+    {
+      "horizon": 5,
+      "true_correlation": 0.1,
+      "power": 0.308
+    },
+    {
+      "horizon": 5,
+      "true_correlation": 0.2,
+      "power": 0.831
+    },
+    {
+      "horizon": 5,
+      "true_correlation": 0.3,
+      "power": 0.986
+    },
+    {
+      "horizon": 5,
+      "true_correlation": 0.4,
+      "power": 1.0
+    },
+    {
+      "horizon": 10,
+      "true_correlation": 0.1,
+      "power": 0.207
+    },
+    {
+      "horizon": 10,
+      "true_correlation": 0.2,
+      "power": 0.588
+    },
+    {
+      "horizon": 10,
+      "true_correlation": 0.3,
+      "power": 0.911
+    },
+    {
+      "horizon": 10,
+      "true_correlation": 0.4,
+      "power": 0.993
+    },
+    {
+      "horizon": 21,
+      "true_correlation": 0.1,
+      "power": 0.142
+    },
+    {
+      "horizon": 21,
+      "true_correlation": 0.2,
+      "power": 0.388
+    },
+    {
+      "horizon": 21,
+      "true_correlation": 0.3,
+      "power": 0.704
+    },
+    {
+      "horizon": 21,
+      "true_correlation": 0.4,
+      "power": 0.938
+    }
+  ]
+}

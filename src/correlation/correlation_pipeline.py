@@ -26,7 +26,9 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy import stats
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.correlation.validation import circular_shift_pvalue, holm  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -192,38 +194,28 @@ def run_cross_correlation(
     Read as: "does the gravity score from LAG days ago predict the
     return in HORIZON days?"
 
-    Returns a DataFrame with pearson_r, pearson_p, spearman_r, spearman_p,
-    n_obs, and a 5% significance flag (*).
+    Returns a DataFrame with pearson_r, spearman_r, the circular-shift p-value of the
+    Spearman correlation (valid for overlapping returns) and its Holm adjustment.
     """
     rows = []
     for lag in lags:
-        feat = f"gravity_lag_{lag}d"
-        if feat not in dataset.columns:
-            continue
         for h in horizons:
-            tgt = f"return_{h}d"
-            if tgt not in dataset.columns:
+            feat, tgt = f"gravity_lag_{lag}d", f"return_{h}d"
+            if feat not in dataset.columns or tgt not in dataset.columns:
                 continue
             sub = dataset[[feat, tgt]].dropna()
-            n = len(sub)
-            if n < 5:
-                pearson_r = pearson_p = spearman_r = spearman_p = np.nan
-            else:
-                pearson_r,  pearson_p  = stats.pearsonr(sub[feat],  sub[tgt])
-                spearman_r, spearman_p = stats.spearmanr(sub[feat], sub[tgt])
-
             rows.append({
-                "gravity_lag_j":  lag,
-                "horizon_j":      h,
-                "pearson_r":      round(float(pearson_r),  4) if not np.isnan(pearson_r)  else np.nan,
-                "pearson_p":      round(float(pearson_p),  4) if not np.isnan(pearson_p)  else np.nan,
-                "spearman_r":     round(float(spearman_r), 4) if not np.isnan(spearman_r) else np.nan,
-                "spearman_p":     round(float(spearman_p), 4) if not np.isnan(spearman_p) else np.nan,
-                "n_obs":          n,
-                "sig_5pct":       "*" if (not np.isnan(float(pearson_p or 1)) and float(pearson_p or 1) < 0.05) else "",
+                "gravity_lag_j": lag,
+                "horizon_j":     h,
+                "pearson_r":     round(float(sub.corr().iloc[0, 1]), 4),
+                "spearman_r":    round(float(sub.corr("spearman").iloc[0, 1]), 4),
+                "spearman_p":    round(circular_shift_pvalue(sub[feat], sub[tgt], 2 * h), 4),
+                "n_obs":         len(sub),
             })
-
-    return pd.DataFrame(rows)
+    result = pd.DataFrame(rows)
+    if not result.empty:
+        result["p_holm"] = holm(result["spearman_p"]).round(4)
+    return result
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -244,9 +236,8 @@ def train_xgboost_continuous(
     Target  : return_Nd (forward return)
 
     Returns (model_final, metrics_dict, feat_importance_df, oof_predictions_df).
-    Out-of-fold (OOF) predictions allow a clean backtest without
-    data leakage: each prediction is made on data never seen
-    during training.
+    Out-of-fold (OOF) predictions: each fold is predicted by a model fitted on earlier days,
+    with a gap of one horizon so that no training label overlaps the test fold.
     """
     try:
         from xgboost import XGBRegressor
@@ -275,7 +266,8 @@ def train_xgboost_continuous(
     gravities = sub["gravity_score"].values
 
     n_splits = max(2, min(n_splits, len(X) // 20))
-    tscv = TimeSeriesSplit(n_splits=n_splits)
+    horizon = int(target_col.removeprefix("return_").removesuffix("d"))
+    tscv = TimeSeriesSplit(n_splits=n_splits, gap=horizon)   # no training label reaches the test fold
 
     log.info(
         "=== Continuous XGBoost | target=%s | %d features | %d obs | %d folds",

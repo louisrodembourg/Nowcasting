@@ -1,585 +1,192 @@
 """
-Phase 4 — Conditional two-regime model.
+Phase 4 — Do congestion signals forecast shipping equities, and does the PINN help?
 
-Architecture
-============
-Regime 1 (normal days)  : Ridge trained on raw AIS features
-Regime 2 (episode days) : Ridge trained on PINN rho_pred + AIS context
+Models (Ridge, expanding-window walk-forward: 252 days to start, 63-day test blocks)
+====================================================================================
+Baseline     : the eight AIS features, one model for every day.
+2Regime-PINN : the baseline, replaced on the PINN windows by a Ridge fitted on past window
+               days, with the PINN density as a feature. NOT out-of-sample: each PINN is
+               fitted offline on its whole 90-day window, and the window is placed around
+               a peak known afterwards. Upper bound only.
 
-Episode detection: CAUSAL — gravity_zscore60 > threshold for min_days consecutive days.
-No look-ahead on the PINN timing.
-
-PINN rho_pred is joined when available (episodes 2019–2022). Outside PINN windows,
-only AIS features are used for both regimes.
-
-Walk-forward
-============
-- Initial training window: 252 days
-- OOS blocks: 63 days (one quarter)
-- Expanding training window at each block
-
-Metrics
+Protocols
 =========
-IC_spearman, directional accuracy, annualised L/S Sharpe
-Comparison: baseline (single Ridge) vs. two regimes
+corrected : features lagged one day, training purged of the labels that overlap the test
+            block, p-values that hold for overlapping returns, Holm adjustment.
+original  : the protocol of the June 2026 report (no lag, no purge, i.i.d. p-values), kept
+            so that the published figures can be reproduced and compared.
+lag-only, purge-only : one correction at a time, to see what each one changes.
 
 Usage
 =====
-    python src/correlation/two_regime_model.py
-    python src/correlation/two_regime_model.py --target BDRY --horizon 21
+    python src/correlation/two_regime_model.py                      # all protocols, side by side
+    python src/correlation/two_regime_model.py --protocol corrected --target MATX --horizon 21
 """
 
 import argparse
-import glob
 import logging
-import warnings
+import sys
+from dataclasses import dataclass
 from pathlib import Path
-from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
-import polars as pl
-import yfinance as yf
-from scipy import stats
 from sklearn.linear_model import Ridge
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-warnings.filterwarnings("ignore")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.correlation import market_data as md  # noqa: E402
+from src.correlation.validation import (  # noqa: E402
+    delta_ic_ci, forward_return, holm, ic_inference, walk_forward_predict,
+)
+
 log = logging.getLogger(__name__)
 
-ROOT         = Path(__file__).resolve().parents[2]
-GRAVITY_PATH = ROOT / "data/features/la_gravity_2017_2022.parquet"
-EQUITY_PATH  = ROOT / "data/financial/equity_proxies_wide.parquet"
-TTC_DIR      = ROOT / "outputs/pinn_yearly"
-OUT_DIR      = ROOT / "outputs/financial"
+PINN_COLS = ["pinn_rho", "gravity_zscore60", "gravity_delta5", "log_waiting", "log_gravity"]
 
-# ── Feature columns ───────────────────────────────────────────────────────────
-
-REGIME1_COLS = [
-    "log_gravity",
-    "gravity_ma7",
-    "gravity_ma21",
-    "gravity_zscore60",
-    "gravity_delta5",
-    "log_waiting",
-    "log_capacity",
-    "congestion_flag",
-]
-
-REGIME2_COLS = [
-    # PINN physical signal — rho only (delta and ma7 are redundant over 90 days)
-    "pinn_rho",
-    # Context AIS
-    "gravity_zscore60",
-    "gravity_delta5",
-    "log_waiting",
-    "log_gravity",
-]
+TARGETS  = ["MATX", "BDRY", "SBLK"]
+HORIZONS = [5, 10, 21]
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# DATA
-# ══════════════════════════════════════════════════════════════════════════════
-
-def load_gravity() -> pd.DataFrame:
-    df = (
-        pl.read_parquet(GRAVITY_PATH)
-        .with_columns(pl.col("date").str.to_date())
-        .sort("date")
-        .to_pandas()
-    )
-    df["date"] = pd.to_datetime(df["date"])
-    return df.set_index("date")
+@dataclass(frozen=True)
+class Protocol:
+    name: str
+    lag_days: int   # calendar days between an AIS day and its first use
+    purge: bool     # drop the training labels that overlap the test block
 
 
-def load_pinn_rho(years=(2019, 2020, 2021, 2022)) -> pd.Series:
-    """
-    Daily PINN rho_pred series (dense over the 90 days of each episode,
-    NaN otherwise). rho_pred is always valid — unlike TTC, which is
-    0 or null for 2021 and 2022.
-    """
-    frames = []
-    for y in years:
-        path = TTC_DIR / f"la_{y}_time_to_clear.parquet"
-        if not path.exists():
-            continue
-        df = pl.read_parquet(path).to_pandas()
-        df["date"] = pd.to_datetime(df["date"])
-        frames.append(df.set_index("date")["rho_pred"])
-    if not frames:
-        return pd.Series(dtype=float)
-    return pd.concat(frames).sort_index()
+PROTOCOLS = {
+    "original":   Protocol("original",   lag_days=0, purge=False),
+    "lag-only":   Protocol("lag-only",   lag_days=md.AIS_LAG_DAYS, purge=False),
+    "purge-only": Protocol("purge-only", lag_days=0, purge=True),
+    "corrected":  Protocol("corrected",  lag_days=md.AIS_LAG_DAYS, purge=True),
+}
 
-
-def load_prices(ticker: str) -> pd.Series:
-    if ticker in ("BDRY", "MATX", "DAC", "CMRE", "GSL"):
-        cached = (
-            pl.read_parquet(EQUITY_PATH)
-            .with_columns(pl.col("date").str.to_date())
-            .to_pandas()
-        )
-        cached["date"] = pd.to_datetime(cached["date"])
-        cached = cached.set_index("date")
-        if ticker in cached.columns:
-            return cached[ticker].dropna()
-    raw = yf.download(ticker, start="2017-01-01", end="2023-01-01",
-                      progress=False, auto_adjust=True)["Close"].squeeze()
-    raw.index = pd.to_datetime(raw.index)
-    return raw.dropna()
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# FEATURE ENGINEERING
-# ══════════════════════════════════════════════════════════════════════════════
 
 def build_feature_matrix(gravity: pd.DataFrame, pinn_rho: pd.Series) -> pd.DataFrame:
-    """
-    Build the full feature matrix (regime 1 + regime 2 + episode flag).
-
-    Episode detection: availability of pinn_rho.
-    NOTE: the PINN is trained on the full 90-day window (look-ahead inside
-    the physical model). rho_pred at the start of the window therefore "sees" future
-    data. This bias is inherent to using a PDE model fitted offline.
-    In production the PINN would be retrained incrementally (out of scope here).
-    """
-    f = pd.DataFrame(index=gravity.index)
-
-    # ── Base features (regime 1) ──────────────────────────────────────────────
-    g = np.log1p(gravity["gravity_score"])
-    f["log_gravity"]      = g
-    f["gravity_ma7"]      = g.rolling(7,  min_periods=3).mean()
-    f["gravity_ma21"]     = g.rolling(21, min_periods=7).mean()
-
-    roll60_mean = g.rolling(60, min_periods=20).mean()
-    roll60_std  = g.rolling(60, min_periods=20).std().replace(0, np.nan)
-    f["gravity_zscore60"] = (g - roll60_mean) / roll60_std
-
-    f["gravity_delta5"]   = g.diff(5)
-    f["log_waiting"]      = np.log1p(gravity["waiting_vessels"])
-    f["log_capacity"]     = np.log1p(gravity["total_capacity"])
-    f["congestion_flag"]  = (f["gravity_zscore60"] > 1.5).astype(float)
-
-    # ── PINN feature (regime 2) — rho only, delta and ma7 redundant over 90 days
-    rho_aligned   = pinn_rho.reindex(f.index)
-    f["pinn_rho"] = rho_aligned
-
-    # ── Regime indicator ──────────────────────────────────────────────────────
-    # Regime 2 = PINN rho available (the physical model is active)
-    # Regime 1 = days outside PINN windows (normal operation)
-    f["in_episode"] = f["pinn_rho"].notna().astype(float)
-
-    # Drop burn-in (first 60 days, for rolling stats)
-    f = f.dropna(subset=["gravity_zscore60"])
+    """AIS features, PINN density and the flag of the PINN windows."""
+    f = md.build_ais_features(gravity)
+    f["pinn_rho"]    = pinn_rho.reindex(f.index)
+    f["pinn_window"] = f["pinn_rho"].notna()
     return f
 
 
-def forward_return(prices: pd.Series, h: int) -> pd.Series:
-    return np.log(prices.shift(-h) / prices)
+def _ridge(alpha: float):
+    return lambda: make_pipeline(StandardScaler(), Ridge(alpha=alpha))
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# TWO-REGIME MODEL
-# ══════════════════════════════════════════════════════════════════════════════
+def predict_models(data: pd.DataFrame, embargo: int) -> pd.DataFrame:
+    """
+    Out-of-sample predictions, on the index of `data`.
 
-@dataclass
-class RegimeModels:
-    r1: Ridge = field(default_factory=lambda: Ridge(alpha=1.0))
-    r2: Ridge = field(default_factory=lambda: Ridge(alpha=0.5))
-    s1: StandardScaler = field(default_factory=StandardScaler)
-    s2: StandardScaler = field(default_factory=StandardScaler)
-    r2_fitted: bool = False
-    n_r1_train: int = 0
-    n_r2_train: int = 0
-
-
-def fit_two_regime(
-    feat: pd.DataFrame,
-    y: np.ndarray,
-    regime1_cols: list[str],
-    regime2_cols: list[str],
-    models: RegimeModels | None = None,
-) -> RegimeModels:
-    if models is None:
-        models = RegimeModels()
-
-    in_ep = feat["in_episode"].values
-    X1 = feat[regime1_cols].values
-    X2 = feat[regime2_cols].values
-
-    # ── Regime 1: trained on ALL days (episodes included)
-    # Training R1 only on non-episode days would deprive the model of the
-    # congestion-peak observations — precisely the most informative ones.
-    # R1 is the universal fallback; R2 overrides it on episode days.
-    mask1 = ~np.isnan(X1).any(1) & ~np.isnan(y)
-    if mask1.sum() >= 50:
-        models.n_r1_train = int(mask1.sum())
-        models.r1.fit(models.s1.fit_transform(X1[mask1]), y[mask1])
-
-    # ── Regime 2: trained on episode days with pinn_rho available
-    mask2 = (in_ep == 1) & ~np.isnan(X2).any(1) & ~np.isnan(y)
-    if mask2.sum() >= 15:
-        models.n_r2_train = int(mask2.sum())
-        models.r2.fit(models.s2.fit_transform(X2[mask2]), y[mask2])
-        models.r2_fitted = True
-    else:
-        models.r2_fitted = False
-
-    return models
-
-
-def predict_two_regime(
-    feat: pd.DataFrame,
-    regime1_cols: list[str],
-    regime2_cols: list[str],
-    models: RegimeModels,
-) -> np.ndarray:
-    n = len(feat)
-    pred = np.full(n, np.nan)
-    in_ep = feat["in_episode"].values
-    X1 = feat[regime1_cols].values
-    X2 = feat[regime2_cols].values
-
-    # Regime 1: all normal days + episode fallback without PINN
-    mask1 = ~np.isnan(X1).any(1)
-    if mask1.sum() > 0:
-        pred[mask1] = models.r1.predict(models.s1.transform(X1[mask1]))
-
-    # Regime 2: episodes with rho_pred available
-    if models.r2_fitted:
-        mask2 = (in_ep == 1) & ~np.isnan(X2).any(1)
-        if mask2.sum() > 0:
-            pred[mask2] = models.r2.predict(models.s2.transform(X2[mask2]))
-
+    Outside the PINN windows the two-regime model IS the baseline: any difference between
+    them comes from the days inside a window.
+    """
+    y = data["fwd_ret"].to_numpy()
+    baseline = walk_forward_predict(data[md.AIS_COLS].to_numpy(), y, _ridge(1.0), embargo)
+    pred = pd.DataFrame({"Baseline": baseline}, index=data.index)
+    if data["pinn_window"].any():
+        # pinn_rho is NaN outside the windows, so this Ridge is fitted and applied inside them only
+        inside = walk_forward_predict(data[PINN_COLS].to_numpy(), y, _ridge(0.5), embargo, min_train=15)
+        pred["2Regime-PINN"] = np.where(np.isnan(inside), baseline, inside)
     return pred
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# WALK-FORWARD
-# ══════════════════════════════════════════════════════════════════════════════
-
-def walk_forward_two_regime(
-    feat: pd.DataFrame,
-    y: np.ndarray,
-    dates: pd.DatetimeIndex,
-    init_train: int = 252,
-    test_block: int = 63,
-) -> dict:
-    n = len(feat)
-    oos_pred, oos_actual, oos_dates = [], [], []
-    regime_log = []
-
-    start = init_train
-    while start < n:
-        end = min(start + test_block, n)
-
-        feat_tr = feat.iloc[:start]
-        y_tr    = y[:start]
-        feat_te = feat.iloc[start:end]
-        y_te    = y[start:end]
-        dates_te = dates[start:end]
-
-        m = fit_two_regime(feat_tr, y_tr, REGIME1_COLS, REGIME2_COLS)
-        preds = predict_two_regime(feat_te, REGIME1_COLS, REGIME2_COLS, m)
-
-        valid = ~np.isnan(preds) & ~np.isnan(y_te)
-        in_ep_te = feat_te["in_episode"].values[valid]
-
-        if valid.sum() > 0:
-            oos_pred.extend(preds[valid])
-            oos_actual.extend(y_te[valid])
-            oos_dates.extend(dates_te[valid])
-            regime_log.append({
-                "block_start":    dates[start].date(),
-                "n_days":         valid.sum(),
-                "n_episode_days": int(in_ep_te.sum()),
-                "r1_train":       m.n_r1_train,
-                "r2_train":       m.n_r2_train,
-                "r2_fitted":      m.r2_fitted,
-            })
-
-        start += test_block
-
-    return {
-        "pred":       np.array(oos_pred),
-        "actual":     np.array(oos_actual),
-        "dates":      pd.DatetimeIndex(oos_dates),
-        "regime_log": pd.DataFrame(regime_log),
-    }
+def evaluate(data: pd.DataFrame, pred: pd.DataFrame, horizon: int) -> tuple[list[dict], list[dict]]:
+    """Metrics on all days, then separately inside (episode) and outside (normal) the PINN windows."""
+    y = data["fwd_ret"].to_numpy()
+    overall, by_regime = [], []
+    for model in pred.columns:
+        p = pred[model].to_numpy()
+        row = {"model": model, **ic_inference(p, y, horizon)}
+        if model != "Baseline":
+            delta, low, high = delta_ic_ci(p, pred["Baseline"].to_numpy(), y, horizon)
+            row |= {"delta_IC": round(delta, 4), "delta_low": round(low, 4), "delta_high": round(high, 4)}
+            in_episode = data["pinn_window"].to_numpy()
+            for regime, mask in (("normal", ~in_episode), ("episode", in_episode)):
+                metrics = ic_inference(np.where(mask, p, np.nan), y, horizon)
+                by_regime.append({"model": model, "regime": regime, **metrics})
+        overall.append(row)
+    return overall, by_regime
 
 
-def walk_forward_baseline(
-    feat: pd.DataFrame,
-    y: np.ndarray,
-    dates: pd.DatetimeIndex,
-    init_train: int = 252,
-    test_block: int = 63,
-) -> dict:
-    """Reference model: a single Ridge trained on all days."""
-    n = len(feat)
-    oos_pred, oos_actual, oos_dates = [], [], []
+def run(protocol: Protocol, targets=None, horizons=None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    features = build_feature_matrix(md.load_gravity(), md.load_pinn()["rho_pred"])
+    log.info("%s protocol | %d days | PINN windows: %d days",
+             protocol.name, len(features), features["pinn_window"].sum())
 
-    start = init_train
-    while start < n:
-        end = min(start + test_block, n)
-
-        X_tr = feat[REGIME1_COLS].values[:start]
-        y_tr = y[:start]
-        X_te = feat[REGIME1_COLS].values[start:end]
-        y_te = y[start:end]
-
-        mask_tr = ~np.isnan(X_tr).any(1) & ~np.isnan(y_tr)
-        mask_te = ~np.isnan(X_te).any(1) & ~np.isnan(y_te)
-
-        if mask_tr.sum() < 50 or mask_te.sum() == 0:
-            start += test_block; continue
-
-        sc = StandardScaler()
-        m  = Ridge(alpha=1.0)
-        m.fit(sc.fit_transform(X_tr[mask_tr]), y_tr[mask_tr])
-        preds = m.predict(sc.transform(X_te[mask_te]))
-
-        oos_pred.extend(preds)
-        oos_actual.extend(y_te[mask_te])
-        oos_dates.extend(dates[start:end][mask_te])
-        start += test_block
-
-    return {
-        "pred":   np.array(oos_pred),
-        "actual": np.array(oos_actual),
-        "dates":  pd.DatetimeIndex(oos_dates),
-    }
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# METRICS + REPORT
-# ══════════════════════════════════════════════════════════════════════════════
-
-def compute_metrics(pred, actual, label="") -> dict:
-    valid = ~(np.isnan(pred) | np.isnan(actual))
-    p, a = pred[valid], actual[valid]
-    if len(p) < 10:
-        return {"label": label, "n_oos": len(p), "note": "insufficient"}
-
-    ic_p,  pv_p  = stats.pearsonr(p, a)
-    ic_s,  pv_s  = stats.spearmanr(p, a)
-    dir_acc = float(np.mean(np.sign(p) == np.sign(a)))
-    rmse    = float(np.sqrt(np.mean((p - a)**2)))
-    ls      = np.where(p > np.median(p), a, -a)
-    sharpe  = float(np.mean(ls) / (np.std(ls) + 1e-10) * np.sqrt(252))
-
-    return {
-        "label":       label,
-        "n_oos":       int(len(p)),
-        "IC_pearson":  round(float(ic_p), 4),
-        "p_pearson":   round(float(pv_p), 4),
-        "IC_spearman": round(float(ic_s), 4),
-        "p_spearman":  round(float(pv_s), 4),
-        "dir_acc":     round(dir_acc, 4),
-        "rmse":        round(rmse, 6),
-        "ls_sharpe":   round(float(sharpe), 4),
-    }
-
-
-def episode_metrics(pred, actual, feat_slice, label="") -> dict:
-    """Separate metrics for episode days vs. normal days."""
-    in_ep = feat_slice["in_episode"].values[:len(pred)]
-    valid = ~(np.isnan(pred) | np.isnan(actual))
-
-    results = {}
-    for regime, mask_ep in [("normal", in_ep == 0), ("episode", in_ep == 1)]:
-        mask = valid & mask_ep[:len(pred)]
-        p, a = pred[mask], actual[mask]
-        if len(p) < 5:
-            results[regime] = {"n": len(p), "note": "insufficient"}
-            continue
-        ic_s, pv_s = stats.spearmanr(p, a)
-        dir_acc    = float(np.mean(np.sign(p) == np.sign(a)))
-        ls         = np.where(p > np.median(p), a, -a)
-        sharpe     = float(np.mean(ls) / (np.std(ls) + 1e-10) * np.sqrt(252))
-        results[regime] = {
-            "n":           int(len(p)),
-            "IC_spearman": round(float(ic_s), 4),
-            "p_spearman":  round(float(pv_s), 4),
-            "dir_acc":     round(dir_acc, 4),
-            "ls_sharpe":   round(float(sharpe), 4),
-        }
-    return results
-
-
-def print_summary(rows: list, title: str):
-    print(f"\n{'='*100}")
-    print(title)
-    print(f"{'='*100}")
-    hdr = (f"{'Target':<6} {'H':>4} {'Model':<13} "
-           f"{'IC_s':>8} {'p':>6} {'DirAcc':>7} {'Sharpe':>8} {'n_oos':>6}")
-    print(hdr)
-    print("─" * 100)
-    for r in sorted(rows, key=lambda x: (x["target"], x["horizon"], x["model"])):
-        star = " ★" if r.get("IC_spearman", 0) > 0.07 and r.get("p_spearman", 1) < 0.05 else ""
-        print(
-            f"{r['target']:<6} {int(r['horizon']):>4} {r['model']:<13} "
-            f"{r.get('IC_spearman', np.nan):>8.4f} {r.get('p_spearman', np.nan):>6.3f} "
-            f"{r.get('dir_acc', np.nan):>7.3f} {r.get('ls_sharpe', np.nan):>8.3f} "
-            f"{r.get('n_oos', 0):>6}{star}"
-        )
-    print("=" * 100)
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# PIPELINE PRINCIPAL
-# ══════════════════════════════════════════════════════════════════════════════
-
-def run(targets=None, horizons=None):
-    # Targets kept for the two-regime model:
-    #   MATX : direct causal link (LA/Pacific container operator → LA port)
-    #   BDRY/SBLK : valid AIS baseline signal, but the PINN episode correlation
-    #               is probably confounded by the 2021 COVID factor (BDI and
-    #               LA congestion both driven up by the same macro demand).
-    #               Kept for comparison, without causal conclusion.
-    if targets  is None: targets  = ["MATX", "BDRY", "SBLK"]
-    if horizons is None: horizons = [5, 10, 21]
-
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    # ── Loading ───────────────────────────────────────────────────────────────
-    log.info("Loading gravity + PINN rho...")
-    gravity  = load_gravity()
-    pinn_rho = load_pinn_rho(years=(2019, 2020, 2021, 2022))
-    feat     = build_feature_matrix(gravity, pinn_rho)
-
-    n_episode = int(feat["in_episode"].sum())
-    n_with_pinn = int(((feat["in_episode"] == 1) & feat["pinn_rho"].notna()).sum())
-    log.info(
-        "Features: %d days | causal episodes: %d (%d%%) | "
-        "episode days + PINN rho: %d",
-        len(feat), n_episode, int(n_episode / len(feat) * 100), n_with_pinn,
-    )
-
-    # Display the detected episodes
-    ep_changes = feat["in_episode"].diff().fillna(0)
-    entries = feat.index[ep_changes == 1]
-    exits   = feat.index[ep_changes == -1]
-    log.info("Detected episodes (%d):", len(entries))
-    for s, e in zip(entries, list(exits) + [feat.index[-1]]):
-        pinn_cover = int(feat.loc[s:e, "pinn_rho"].notna().sum())
-        log.info("  %s → %s (%d d) | PINN rho available: %d d",
-                 s.date(), e.date(), (e - s).days, pinn_cover)
-
-    all_rows = []
-    ep_rows  = []
-
-    for ticker in targets:
-        log.info("\n%s %s", "═"*60, ticker)
-        prices = load_prices(ticker)
+    overall, by_regime = [], []
+    for ticker in targets or TARGETS:
+        prices = md.load_prices(ticker)
         if prices.empty:
-            log.warning("No data for %s", ticker); continue
+            log.warning("No prices for %s: skipped", ticker)
+            continue
+        for h in horizons or HORIZONS:
+            data = md.align_with_returns(features, forward_return(prices, h), protocol.lag_days)
+            if len(data) < 300:
+                log.warning("Not enough observations for %s h=%d", ticker, h)
+                continue
+            pred = predict_models(data, embargo=h if protocol.purge else 0)
+            for rows, target_rows in zip((overall, by_regime), evaluate(data, pred, h)):
+                rows += [{"protocol": protocol.name, "target": ticker, "horizon": h, **r} for r in target_rows]
 
-        for h in horizons:
-            fwd_ret = forward_return(prices, h)
-
-            # Aligner features + rendements
-            combined = feat.join(fwd_ret.rename("fwd_ret"), how="inner").dropna(subset=["fwd_ret"])
-            y      = combined["fwd_ret"].values
-            dates  = combined.index
-
-            if len(combined) < 300:
-                log.warning("Not enough obs for %s h=%d", ticker, h); continue
-
-            log.info("  h=%2dd | %d obs | episodes: %d d",
-                     h, len(combined),
-                     int(combined["in_episode"].sum()))
-
-            # ── Baseline (Ridge unique) ───────────────────────────────────
-            base_res = walk_forward_baseline(combined, y, dates)
-            m_base   = compute_metrics(base_res["pred"], base_res["actual"],
-                                       f"Baseline|{ticker}|h{h}")
-            m_base.update({"target": ticker, "horizon": h, "model": "Baseline"})
-            all_rows.append(m_base)
-
-            log.info("  Baseline  : IC_s=%+.3f (p=%.3f) | DirAcc=%.3f | Sharpe=%.3f | n=%d",
-                     m_base["IC_spearman"], m_base["p_spearman"],
-                     m_base["dir_acc"], m_base["ls_sharpe"], m_base["n_oos"])
-
-            # ── Two regimes ───────────────────────────────────────────────
-            tr_res = walk_forward_two_regime(combined, y, dates)
-            m_tr   = compute_metrics(tr_res["pred"], tr_res["actual"],
-                                     f"2Regime|{ticker}|h{h}")
-            m_tr.update({"target": ticker, "horizon": h, "model": "2Regime"})
-            all_rows.append(m_tr)
-
-            delta_ic = m_tr["IC_spearman"] - m_base["IC_spearman"]
-            delta_sh = m_tr["ls_sharpe"]   - m_base["ls_sharpe"]
-            sign     = "▲" if delta_ic > 0.003 else ("▼" if delta_ic < -0.003 else "─")
-
-            log.info("  2-Regime  : IC_s=%+.3f (p=%.3f) | DirAcc=%.3f | Sharpe=%.3f | "
-                     "ΔIC_s=%+.3f | ΔSharpe=%+.3f  %s",
-                     m_tr["IC_spearman"], m_tr["p_spearman"],
-                     m_tr["dir_acc"], m_tr["ls_sharpe"],
-                     delta_ic, delta_sh, sign)
-
-            # ── Per-regime metrics ────────────────────────────────────────
-            ep_m = episode_metrics(tr_res["pred"], tr_res["actual"], combined,
-                                   label=f"{ticker}|h{h}")
-            for regime, rm in ep_m.items():
-                if "IC_spearman" in rm:
-                    ep_rows.append({
-                        "target": ticker, "horizon": h, "regime": regime, **rm
-                    })
-                    log.info("    [%s] IC_s=%+.3f (p=%.3f) | DirAcc=%.3f | Sharpe=%.3f | n=%d",
-                             regime, rm["IC_spearman"], rm["p_spearman"],
-                             rm["dir_acc"], rm["ls_sharpe"], rm["n"])
-
-            # ── Detailed regime block ─────────────────────────────────────
-            if not tr_res["regime_log"].empty:
-                rl = tr_res["regime_log"]
-                ep_blocks = rl[rl["n_episode_days"] > 0]
-                if not ep_blocks.empty:
-                    log.info("  Blocks with episodes (%d): r2_fitted=%s | mean r2_train=%.0f d",
-                             len(ep_blocks),
-                             ep_blocks["r2_fitted"].any(),
-                             ep_blocks["r2_train"].mean())
-
-    # ── Summary tables ────────────────────────────────────────────────────────
-    print_summary(all_rows, "BASELINE vs. TWO REGIMES (OOS walk-forward)")
-
-    if ep_rows:
-        print(f"\n{'='*80}")
-        print("PERFORMANCE PER REGIME (normal days vs. episode days) — two-regime model")
-        print(f"{'='*80}")
-        print(f"{'Target':<6} {'H':>4} {'Regime':<10} {'IC_s':>8} {'p':>6} "
-              f"{'DirAcc':>7} {'Sharpe':>8} {'n':>5}")
-        print("─" * 80)
-        for r in sorted(ep_rows, key=lambda x: (x["target"], x["horizon"], x["regime"])):
-            print(f"{r['target']:<6} {int(r['horizon']):>4} {r['regime']:<10} "
-                  f"{r['IC_spearman']:>8.4f} {r['p_spearman']:>6.3f} "
-                  f"{r['dir_acc']:>7.3f} {r['ls_sharpe']:>8.3f} {r['n']:>5}")
-        print("=" * 80)
-
-    # ── Save ──────────────────────────────────────────────────────────────────
-    df_all = pd.DataFrame(all_rows)
-    df_ep  = pd.DataFrame(ep_rows)
-    df_all.to_csv(OUT_DIR / "two_regime_results.csv",     index=False)
-    df_ep.to_csv(OUT_DIR  / "two_regime_by_regime.csv",   index=False)
-    log.info("Results saved in %s", OUT_DIR)
-
-    return df_all, df_ep
+    results, regimes = pd.DataFrame(overall), pd.DataFrame(by_regime)
+    for table in (results, regimes):
+        if "p_shift" in table:
+            table["p_holm"] = holm(table["p_shift"]).round(4)
+            table["n_independent"] = table["n_independent"].astype("Int64")
+    return results, regimes
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# CLI
-# ══════════════════════════════════════════════════════════════════════════════
+def to_markdown(results: pd.DataFrame, regimes: pd.DataFrame) -> str:
+    def table(df: pd.DataFrame, columns: list[str]) -> str:
+        columns = [c for c in columns if c in df.columns]
+        rows = [["" if pd.isna(v) else str(v) for v in row] for row in df[columns].itertuples(index=False)]
+        return "\n".join("| " + " | ".join(r) + " |" for r in [columns, ["---"] * len(columns), *rows])
+
+    keys = ["protocol", "target", "horizon", "model"]
+    stats_cols = ["n_oos", "n_independent", "IC_spearman", "ci_low", "ci_high", "p_iid", "p_shift", "p_holm"]
+    parts = [
+        "# Port congestion and shipping equities: original vs corrected protocol",
+        "Generated by `python src/correlation/two_regime_model.py`. `p_iid` assumes independent days and is "
+        "wrong here (overlapping returns); read `p_shift` and `p_holm`. `2Regime-PINN` contains look-ahead.",
+        "## All out-of-sample days",
+        table(results.sort_values(["target", "horizon", "model", "protocol"]),
+              keys + stats_cols + ["delta_IC", "delta_low", "delta_high", "dir_acc", "ls_sharpe"]),
+    ]
+    if not regimes.empty:
+        parts += [
+            "## Episode and normal days",
+            table(regimes.sort_values(["target", "horizon", "model", "regime", "protocol"]),
+                  keys + ["regime", "n_oos", "n_independent", "IC_spearman", "ci_low", "ci_high", "p_shift", "p_holm"]),
+        ]
+    return "\n\n".join(parts) + "\n"
+
 
 def main():
-    parser = argparse.ArgumentParser(description="Conditional two-regime model")
-    parser.add_argument("--target",   nargs="+", default=["BDRY", "SBLK", "MATX"],
-                        help="Equity targets (default: BDRY SBLK MATX)")
-    parser.add_argument("--horizon",  type=int, nargs="+", default=[5, 10, 21],
-                        help="Horizons in days (default: 5 10 21)")
+    parser = argparse.ArgumentParser(description="AIS baseline vs two-regime models, original vs corrected protocol")
+    parser.add_argument("--target",   nargs="+", default=TARGETS)
+    parser.add_argument("--horizon",  type=int, nargs="+", default=HORIZONS, help="Trading days")
+    parser.add_argument("--protocol", choices=[*PROTOCOLS, "all"], default="all")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s",
-                        datefmt="%H:%M:%S")
-    run(targets=args.target, horizons=args.horizon)
+    names = list(PROTOCOLS) if args.protocol == "all" else [args.protocol]
+    tables = [run(PROTOCOLS[name], args.target, args.horizon) for name in names]
+    results = pd.concat([t[0] for t in tables], ignore_index=True)
+    regimes = pd.concat([t[1] for t in tables], ignore_index=True)
+    for table in (results, regimes):
+        if not table.empty:
+            table["protocol"] = pd.Categorical(table["protocol"], categories=list(PROTOCOLS))
+
+    md.OUT_DIR.mkdir(parents=True, exist_ok=True)
+    results.to_csv(md.OUT_DIR / "two_regime_results.csv", index=False)
+    regimes.to_csv(md.OUT_DIR / "two_regime_by_regime.csv", index=False)
+    report = to_markdown(results, regimes)
+    (md.OUT_DIR / "two_regime_results.md").write_text(report)
+    print(report)
+    log.info("Saved in %s", md.OUT_DIR)
 
 
 if __name__ == "__main__":

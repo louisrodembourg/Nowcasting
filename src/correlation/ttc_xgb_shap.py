@@ -26,6 +26,13 @@ Supervised target:
                               Empirical TTC proxy — more robust than an arbitrary
                               threshold on ρ̂(x,t).
 
+Retrospective, not a forecast:
+    The PINN summaries are computed over the whole episode, whose length is the target. With
+    the yearly PINNs of 2019-2024, area_under_rho ranks episodes in exactly the same order as
+    their duration within a year. The regression explains finished episodes; its test error says
+    nothing about predicting the end of an ongoing one. A forecast needs features frozen at a
+    given age of the episode.
+
 CLI usage:
     python src/correlation/ttc_xgb_shap.py \\
         --input outputs/financial/houston_events.csv \\

@@ -15,7 +15,6 @@ import logging
 import sys
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -23,7 +22,6 @@ import numpy as np
 import polars as pl
 from scipy import sparse
 from scipy.sparse.linalg import eigsh
-from scipy.spatial import ConvexHull
 from sklearn.neighbors import NearestNeighbors
 
 from src.clustering.hdbscan_daily import cluster_day

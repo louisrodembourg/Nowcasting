@@ -1,0 +1,70 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.correlation import market_data as md
+from src.correlation.two_regime_model import build_feature_matrix, evaluate, predict_models
+from src.correlation.validation import forward_return
+
+
+@pytest.fixture
+def gravity():
+    rng = np.random.default_rng(0)
+    days = pd.date_range("2017-01-01", "2020-12-31")
+    level = np.convolve(rng.standard_normal(len(days) + 29), np.ones(30) / np.sqrt(30), "valid")
+    return pd.DataFrame({
+        "gravity_score": np.exp(8 + level),
+        "waiting_vessels": np.maximum(0, 15 + 5 * level).round(),
+        "total_capacity": 1e5 * np.exp(0.3 * level),
+    }, index=days)
+
+
+@pytest.fixture
+def data(gravity):
+    """Trading-day table with two 90-day PINN windows, in 2019 and 2020."""
+    rng = np.random.default_rng(1)
+    windows = pd.date_range("2019-03-01", periods=90).append(pd.date_range("2020-03-01", periods=90))
+    features = build_feature_matrix(gravity, pd.Series(rng.random(180), index=windows))
+    trading_days = pd.bdate_range("2017-01-01", "2020-12-31")
+    prices = pd.Series(np.exp(np.cumsum(0.02 * rng.standard_normal(len(trading_days)))), index=trading_days)
+    return md.align_with_returns(features, forward_return(prices, 5), lag_days=0)
+
+
+def test_episode_metrics_use_the_episode_days(data):
+    """
+    Regression test. The episode flag used to be read from the first rows of the table
+    while predictions start 252 rows later: the "episode" IC was measured on days about
+    one year before the episodes.
+    """
+    pred = predict_models(data, embargo=5)
+    y = data["fwd_ret"].to_numpy()
+    in_window = data["pinn_window"].to_numpy()
+    pred["2Regime-PINN"] = np.where(in_window, y, -y)       # right on episode days only
+    _, by_regime = evaluate(data, pred.where(pred["Baseline"].notna()), horizon=5)
+    episode = next(r for r in by_regime if r["model"] == "2Regime-PINN" and r["regime"] == "episode")
+    assert episode["IC_spearman"] == pytest.approx(1.0)
+    assert episode["n_oos"] == in_window.sum()
+
+
+def test_two_regime_model_equals_the_baseline_outside_the_windows(data):
+    pred = predict_models(data, embargo=5)
+    outside, inside = ~data["pinn_window"], data["pinn_window"]
+    pd.testing.assert_series_equal(pred["2Regime-PINN"][outside], pred["Baseline"][outside], check_names=False)
+    assert (pred["2Regime-PINN"][inside] != pred["Baseline"][inside]).any()
+
+
+def test_ais_features_ignore_the_future(gravity):
+    cut = 800
+    changed = gravity.copy()
+    changed.iloc[cut:] *= 50
+    a = build_feature_matrix(gravity, pd.Series(dtype=float)).loc[:gravity.index[cut - 1]]
+    b = build_feature_matrix(changed, pd.Series(dtype=float)).loc[:gravity.index[cut - 1]]
+    pd.testing.assert_frame_equal(a, b)
+
+
+def test_lagged_features_come_from_the_previous_calendar_day(gravity):
+    features = md.build_ais_features(gravity)
+    monday, sunday = pd.Timestamp("2018-06-04"), pd.Timestamp("2018-06-03")
+    returns = pd.Series(0.0, index=pd.bdate_range("2018-01-01", "2018-12-31"))
+    aligned = md.align_with_returns(features, returns, lag_days=1)
+    assert aligned.loc[monday, "log_gravity"] == features.loc[sunday, "log_gravity"]

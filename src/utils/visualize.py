@@ -25,7 +25,6 @@ from folium.plugins import HeatMapWithTime
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
-import numpy as np
 import polars as pl
 
 from src.clustering.hdbscan_daily import cluster_day

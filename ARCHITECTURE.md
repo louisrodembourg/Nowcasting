@@ -32,6 +32,7 @@ outputs/financial/*.csv, figures
 | `ingestion/trajectory.py` | Linear / cubic Hermite interpolation (Hermite when the heading changes by more than 30°) and Douglas–Peucker compression. |
 | `clustering/hdbscan_daily.py` | Daily HDBSCAN (haversine metric) on stationary episodes (SOG < 1 kt). Labels clusters as *docked* or *waiting* using heading dispersion and geographic zones. |
 | `clustering/features_daily.py` | 13 daily features: vessel count, SOG statistics, utilisation rate, cluster/noise statistics, membership scores, draft, blocked capacity, tanker ratio. |
+| `clustering/anchorage_count.py` | Cargo ships and tankers stopped inside the anchorage: one fixed definition for every year from 2018. |
 | `clustering/visualize_clusters.py`, `utils/visualize.py` | Folium / Plotly maps of the clusters (single day or animated period). |
 | `scripts/run_phase1.py` | Orchestrator: download → clustering → features over a date range. |
 
@@ -57,13 +58,16 @@ outputs/financial/*.csv, figures
 
 | Module | Role |
 |---|---|
-| `correlation/financial_pipeline.py` | Builds the per-episode dataset (gravity score, PINN TTC, PINN summaries) and aligns it with an asset's forward returns. Ends with the trading-signal output. |
-| `correlation/correlation_pipeline.py` | Continuous approach: cross-correlogram and XGBoost (`TimeSeriesSplit`) on the daily gravity score. |
-| `correlation/ttc_xgb_shap.py` + `scripts/run_phase4_xgb.py` | XGBoost regression of episode duration from PINN features, with SHAP summary and waterfall plots. |
-| `correlation/correlation_analysis.py` | Spearman lag-scan: features × targets × horizons × lags. |
-| `correlation/predict_returns.py` | Walk-forward Ridge / XGBoost baselines on MATX, BDRY, SBLK and container stocks. |
-| `correlation/two_regime_model.py` | Causal episode detection that switches between a normal-day model and an episode model fed with PINN ρ. |
-| `correlation/pinn_vs_baseline.py`, `five_steps_explanation.py`, `naive_gravity_test.py` | Ablations: what the PINN adds, the step-by-step IC progression, and the naive gravity-score test. |
+| `correlation/validation.py` | Purged walk-forward, circular-shift and Newey–West p-values, block-bootstrap intervals, Holm adjustment, Sharpe ratio without overlap. Used by every script below. |
+| `correlation/market_data.py` | Loads the AIS signal, PINN density and prices, builds the eight AIS features, aligns them with forward returns one day later. |
+| `correlation/two_regime_model.py` | Published models under the original protocol, each correction alone, and the corrected protocol. |
+| `correlation/predict_returns.py` | Walk-forward Ridge / XGBoost on MATX, BDRY, SBLK and container stocks. |
+| `correlation/pinn_vs_baseline.py`, `five_steps_explanation.py`, `naive_gravity_test.py`, `correlation_analysis.py` | PINN ablation on common days, successive transformations of the signal, raw-score test, exploratory lag scan. |
+| `correlation/correlation_pipeline.py` | Continuous approach: cross-correlogram and XGBoost (`TimeSeriesSplit` with a gap of one horizon) on the daily gravity score. |
+| `correlation/financial_pipeline.py` | Per-episode dataset (gravity score, PINN TTC, PINN summaries) aligned with an asset's forward returns. TTC and PINN summaries describe finished episodes. |
+| `correlation/ttc_xgb_shap.py` + `scripts/run_phase4_xgb.py` | XGBoost regression of episode duration from PINN features, with SHAP plots. Retrospective: the features are computed over the whole episode. |
+| `scripts/run_phase4_results.py` | The pre-declared analysis of `docs/validation/protocol.md`. |
+| `scripts/validate_inference.py` | Simulation study: false positives and power of the statistics on noise with a known answer. |
 | `index/scrap_index.py`, `index/visualize_index.py`, `ingestion/download_index.py` | Download freight indices and equity prices, and plot them against the gravity score. |
 
 ## Tooling
@@ -71,7 +75,7 @@ outputs/financial/*.csv, figures
 | Path | Role |
 |---|---|
 | `scripts/make_readme_figures.py` | Rebuilds the README figures (`docs/img/`) from pipeline outputs. |
-| `tests/` | pytest suite: LWR residual on an analytic travelling wave, AIS kinematic filter, PINN field summaries, XGBoost + SHAP pipeline on synthetic episodes. Runs in GitHub Actions on every push. |
+| `tests/` | pytest suite: LWR residual on an analytic travelling wave, AIS kinematic filter, PINN field summaries, XGBoost + SHAP pipeline on synthetic episodes, and the market validation code (no training label in the test block, episode metrics on the episode days, false-positive rates). Runs in GitHub Actions on every push. |
 
 ## Conventions
 
